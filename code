@@ -1,4 +1,4 @@
--- Surf Giant Wave HUB V3 | Surf Pro Suite engine + KHASTIFY-inspired UI
+-- Surf Giant Wave HUB V4 | Surf Pro Suite engine + KHASTIFY-inspired UI
 -- Client-side integration; game updates/server validation may affect features.
 local Players=game:GetService('Players')
 local RS=game:GetService('ReplicatedStorage')
@@ -8,6 +8,7 @@ local Tween=game:GetService('TweenService')
 local Http=game:GetService('HttpService')
 local LP=Players.LocalPlayer
 local ENV=(getgenv and getgenv()) or _G
+if ENV.SGW_HUB_V4 and ENV.SGW_HUB_V4.Unload then pcall(ENV.SGW_HUB_V4.Unload) end
 if ENV.SGW_HUB_V3 and ENV.SGW_HUB_V3.Unload then pcall(ENV.SGW_HUB_V3.Unload) end
 if ENV.SGW_HUB_V2 and ENV.SGW_HUB_V2.Unload then pcall(ENV.SGW_HUB_V2.Unload) end
 if ENV.SGW_HUB_V1 and ENV.SGW_HUB_V1.Unload then pcall(ENV.SGW_HUB_V1.Unload) end
@@ -20,7 +21,7 @@ local function loadModule(folder,name)
     if not m then return nil end
     local ok,v=pcall(require,m)
     if ok then return v end
-    warn('[SGW V3] module unavailable: '..name..' '..tostring(v))
+    warn('[SGW V4] module unavailable: '..name..' '..tostring(v))
 end
 local client=LP:WaitForChild('PlayerScripts'):WaitForChild('Client'):WaitForChild('Modules')
 local shared=RS:WaitForChild('Modules')
@@ -37,7 +38,7 @@ local SurfConfig=loadModule(shared,'SurfConfig')
 local BoardConfig=loadModule(shared,'BoardConfig')
 local Whirlpool=loadModule(shared,'Whirlpool')
 local Earn=RS:WaitForChild('Remotes'):FindFirstChild('Earn')
-local cfg={enabled=false,preset='MAX_PROFIT',amount=5000,autoMoney=false,humanize=true,autoBankX10=true,huntWhirlpool=true,semiAirTricks=true,semiAutoLand=true,semiLipAssist=true,semiSafetyAssist=true,semiBoostAssist=true,chaseEvade=true}
+local cfg={enabled=false,preset='MAX_PROFIT',amount=5000,autoMoney=false,humanize=true,autoBankX10=true,huntWhirlpool=true,semiAirTricks=true,semiAutoLand=true,semiLipAssist=true,semiSafetyAssist=true,semiBoostAssist=true,chaseEvade=true,airHover=false,extraLandingSafety=true}
 local presets={'MAX_PROFIT','EPIC_PRO','SEMI_AUTO'}
 local state={phase='OFF',lastMoney=0,banked=0,jumps=0,wipes=0,lastRating='-',uiVisible=true}
 -- Surf Pro Suite integration: native Controls.Move / Controls.Held overrides.
@@ -47,9 +48,18 @@ local DifficultyConfig=loadModule(shared,'DifficultyConfig')
 local CurrentField=loadModule(shared,'CurrentField')
 local MapConfig=loadModule(shared,'MapConfig')
 local PoliceConfig=loadModule(shared,'PoliceConfig')
-local BANK_SCORE_TARGET=1000000
+local BANK_SCORE_TARGET=500000
 local bankCycle={waiting=false,started=0,bankedAt=0,previousPoints=0}
-local function comboScore()
+local scoreProbe={value=nil,source='ESTIMATE',last=0,raw='',label=nil}
+local function parseScore(text)
+    local t=tostring(text or ''):lower():gsub(',',''):gsub('%s+','')
+    -- Supports 500,000 / 500K / 1.2M, without confusing a multiplier like x10.
+    local n,suffix=t:match('([%d%.]+)([kmb])')
+    if n then return math.floor((tonumber(n) or 0)*({k=1000,m=1000000,b=1000000000})[suffix]+.5) end
+    local numeric=t:match('(%d%d%d%d%d+)')
+    return tonumber(numeric)
+end
+local function estimatedScore()
     local points=tonumber(Line and Line.Points) or 0
     local moves=tonumber(Line and Line.Moves) or 0
     local mult=1
@@ -59,8 +69,40 @@ local function comboScore()
     end
     return math.round(points*math.max(1,moves)*mult)
 end
+local function sampleGameScore()
+    local now=os.clock()
+    if now-scoreProbe.last<.15 then return end
+    scoreProbe.last=now
+    local pg=LP:FindFirstChildOfClass('PlayerGui')
+    if not pg then scoreProbe.value=nil;scoreProbe.source='ESTIMATE';return end
+    local camera=workspace.CurrentCamera
+    local vp=camera and camera.ViewportSize or Vector2.new(1920,1080)
+    local best,bestRank,bestLabel=nil,-1,nil
+    for _,obj in ipairs(pg:GetDescendants()) do
+        if obj:IsA('TextLabel') and obj.Visible and obj.AbsoluteSize.X>0 then
+            local pos=obj.AbsolutePosition
+            if pos.X<vp.X*.48 and pos.Y>vp.Y*.43 then
+                local text=obj.Text or ''
+                local ancestry=(obj.Name..' '..(obj.Parent and obj.Parent.Name or '')):lower()
+                local hasScoreContext=ancestry:find('score') or ancestry:find('combo') or ancestry:find('point') or ancestry:find('line') or text:lower():find('score') or text:lower():find('combo') or text:lower():find('pts')
+                local val=parseScore(text)
+                if val and val>=1000 and val<=1e12 then
+                    local rank=(hasScoreContext and 100 or 0)+pos.Y/vp.Y*10-(pos.X/vp.X)*5
+                    -- Unlabeled values are ambiguous (money, speed, etc.); don't bank on them.
+                    if hasScoreContext and rank>bestRank then best,bestRank,bestLabel=val,rank,obj end
+                end
+            end
+        end
+    end
+    scoreProbe.value=best
+    scoreProbe.label=bestLabel
+    scoreProbe.source=best and 'GAME UI' or 'ESTIMATE'
+end
+local function comboScore()
+    return scoreProbe.value or estimatedScore()
+end
 local function bankThresholdReached()
-    return cfg.enabled and cfg.preset=='MAX_PROFIT' and cfg.autoBankX10
+    return cfg.enabled and cfg.autoBankX10
         and (tonumber(Line and Line.Moves) or 0)>=10 and comboScore()>=BANK_SCORE_TARGET
 end
 local function clearBankCycle()
@@ -315,6 +357,10 @@ local function computeAirControls(dt,preset,board,userMove,userBoost,userBrake,u
     local realLeft=(not gear.jet and (gear.float or 1)<.96) and bot.predAir or math.min(gameLeft,bot.predAir)
     local plan=bot.plan
     if not plan then plan=buildAirPlan(preset,board,realLeft);bot.plan=plan end
+    if cfg.extraLandingSafety and Session.Mode=='Hard' then
+        plan.axisMargin=math.max(plan.axisMargin,.27)
+        plan.holdReleaseLeft=math.max(plan.holdReleaseLeft,.48)
+    end
     -- Once banking is requested, finish active rotations safely without starting new tricks.
     if bankCycle.waiting then
         plan.queueIdx=#plan.queue+1
@@ -404,8 +450,8 @@ local function computeAirControls(dt,preset,board,userMove,userBoost,userBrake,u
     local score=math.round((Tricks.Points or 0)*(1+TrickConfig.VARIETY*math.max(0,kinds-1)))
     bot.phase=('%dk %.1fK AIR'):format(kinds,score/1000)
     local block=plan.isOffshore and active and active.button~='Jump'
-    local canFlip=not block and fr<=.5 and realLeft>realAxisTime(360,ft,rush,true,realistic)+plan.axisMargin
-    local canSpin=not block and sr<=.5 and realLeft>realAxisTime(360,st,rush,true,realistic)+plan.axisMargin
+    local canFlip=not bankCycle.waiting and not block and fr<=.5 and realLeft>realAxisTime(360,ft,rush,true,realistic)+plan.axisMargin
+    local canSpin=not bankCycle.waiting and not block and sr<=.5 and realLeft>realAxisTime(360,st,rush,true,realistic)+plan.axisMargin
     local ay,ax=0,0
     if not block then
         if fr>.5 then ay=select(1,solveAxis(flip,fr,ft,true))
@@ -431,8 +477,8 @@ local function computeAirControls(dt,preset,board,userMove,userBoost,userBrake,u
         local kf=plan.isOffshore and TrickConfig.HULL.roll or TrickConfig.KICKFLIP
         local hold=plan.isOffshore and .14 or kf.hold
         local need=hold+(kf.time+kf.pop*.5)/math.min(kf.rush or 1.35,rush)+kf.catch+plan.axisMargin+.05
-        if not active and not plan.isSki and not plan.didKickflip and realLeft>need then jump=true
-        elseif plan.queueIdx<=#plan.queue then
+        if not bankCycle.waiting and not active and not plan.isSki and not plan.didKickflip and realLeft>need then jump=true
+        elseif not bankCycle.waiting and plan.queueIdx<=#plan.queue then
             local chosen,idx
             for i=plan.queueIdx,#plan.queue do
                 local item=plan.queue[i]
@@ -819,19 +865,20 @@ local function beginAir()
     end
 end
 local function stepBot(dt)
+    sampleGameScore()
     if Surf.State=='Ride' then bot.surfaceRun+=dt else bot.surfaceRun=0 end
     if not cfg.enabled or not gameplayActive() then
         if not cfg.enabled then clearBankCycle() end
         resetOverrides();bot.phase=not cfg.enabled and 'OFF' or (Surf.State=='Wipe' and 'RECOVERING' or 'PAUSED')
         bot.inAir=false;bot.plan=nil;state.phase=bot.phase;return
     end
-    if bankCycle.waiting and (not cfg.autoBankX10 or cfg.preset~='MAX_PROFIT') then clearBankCycle() end
+    if bankCycle.waiting and not cfg.autoBankX10 then clearBankCycle() end
     if not bankCycle.waiting and bankThresholdReached() then
         bankCycle.waiting=true;bankCycle.started=os.clock()
         bot.waterMode='BANK_SAFE'
         bot.nextLaunchAt=os.clock()+1.0
     end
-    if bankCycle.waiting and (tonumber(Line and Line.Points) or 0)<=0 then clearBankCycle() end
+    -- Do not clear on temporary score resets; wait for Line.Banked or a wipeout.
     if not LP:GetAttribute('SharkTier') and bot.police.active then
         bot.police.active=false;bot.police.heat=0;bot.police.unitCount=0;bot.snapTimer=0
     end
@@ -895,16 +942,16 @@ if Controls and originalMove and originalHeld then
         return originalHeld(action,...)
     end
 end
-local stepName='SGW_HUB_V3_STEP'
+local stepName='SGW_HUB_V4_STEP'
 Run:BindToRenderStep(stepName,Enum.RenderPriority.Camera.Value-2,function(dt)
     if not live then return end
     local ok,err=pcall(stepBot,dt)
-    if not ok then resetOverrides();state.phase='BOT ERROR';warn('[SGW V3]',err) end
+    if not ok then resetOverrides();state.phase='BOT ERROR';warn('[SGW V4]',err) end
 end)
 if Surf and Surf.Launched then bind(Surf.Launched.Event,function()
     if not cfg.enabled then return end
     local ok,err=pcall(beginAir)
-    if not ok then warn('[SGW V3] launch:',err) end
+    if not ok then warn('[SGW V4] launch:',err) end
 end) end
 if Ride and Ride.Touchdown then bind(Ride.Touchdown.Event,function()
     task.defer(function()
@@ -925,7 +972,7 @@ if Ride and Ride.Rewarded then bind(Ride.Rewarded.Event,function(label)
     if type(label)=='string' then state.lastRating=label;if label=='MYTHICAL' then bot.mythicalCount+=1 end end
 end) end
 if Surf and Surf.Wiped then bind(Surf.Wiped.Event,function(reason)
-    state.wipes+=1;bot.snapTimer=0;bot.snapBrakeTimer=0
+    state.wipes+=1;clearBankCycle();bot.snapTimer=0;bot.snapBrakeTimer=0
     bot.lastWipe=tostring(reason or 'wave')
 end) end
 local remotes=RS:FindFirstChild('Remotes')
@@ -995,7 +1042,7 @@ local function updateClock() local t=DateTime.now();clock.Text=t:FormatLocalTime
 updateClock()
 local content=make('Frame',{Position=UDim2.fromOffset(124,14),Size=UDim2.fromOffset(410,566),BackgroundTransparency=1},window)
 local heading=make('TextLabel',{Position=UDim2.fromOffset(8,4),Size=UDim2.fromOffset(320,31),BackgroundTransparency=1,Text='MONEY',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamBold,TextSize=19,TextColor3=C.text},content)
-local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V2',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
+local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V4',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
 local pages={};local nav={};local tabs={'Money','Auto Surf','Automation','Statistics','Settings'}
 local function label(p,text,size,color,height)
     return make('TextLabel',{Size=UDim2.new(1,-10,0,height or 22),BackgroundTransparency=1,Text=text,TextColor3=color or C.text,TextSize=size or 12,Font=Enum.Font.Gotham,TextXAlignment=Enum.TextXAlignment.Left,TextWrapped=true},p)
@@ -1079,8 +1126,8 @@ label(auto,'Surf Pro Suite engine: native controls, predictive wave steering, tr
 -- AUTOMATION
 local options=pages.Automation
 label(options,'SURFING OPTIONS',13,C.accent,27)
-for _,pair in ipairs({{'Humanize steering','humanize'},{'Auto bank at ~1M (x10 profit)','autoBankX10'},{'Hunt whirlpools','huntWhirlpool'},{'Semi · air tricks','semiAirTricks'},{'Semi · auto land','semiAutoLand'},{'Semi · lip assist','semiLipAssist'},{'Semi · safety guard','semiSafetyAssist'},{'Semi · boost assist','semiBoostAssist'},{'Chase evasion','chaseEvade'}}) do toggle(options,pair[1],pair[2]) end
-label(options,'Settings directly control the Surf Pro Suite automation engine.',11,C.muted,48)
+for _,pair in ipairs({{'Humanize steering','humanize'},{'Auto bank at 500K (x10 profit)','autoBankX10'},{'Hunt whirlpools','huntWhirlpool'},{'Semi · air tricks','semiAirTricks'},{'Semi · auto land','semiAutoLand'},{'Semi · lip assist','semiLipAssist'},{'Semi · safety guard','semiSafetyAssist'},{'Semi · boost assist','semiBoostAssist'},{'Chase evasion','chaseEvade'},{'Extra landing safety (Hard)','extraLandingSafety'}}) do toggle(options,pair[1],pair[2]) end
+label(options,'Hover / infinite airtime is not enabled: needs physics and score validation before release.',11,C.muted,48)
 -- STATS
 local stats=pages.Statistics
 label(stats,'LIVE TELEMETRY',13,C.accent,27)
@@ -1098,7 +1145,7 @@ label(settings,'KEYBINDS',13,C.accent,27)
 label(settings,'RightShift — Show / hide UI\nF1 — Enable / disable surf bot\nF2 — Cycle surf preset',12,C.text,75)
 local unload
 button(settings,'UNLOAD SURF GIANT WAVE HUB',function() if unload then unload() end end)
-label(settings,'V2 is independent of KHASTIFY HUB. Reloading V2 cleans up the previous instance.',11,C.muted,55)
+label(settings,'V4 is independent of KHASTIFY HUB. Reloading V4 cleans up the previous instance.',11,C.muted,55)
 local close=round(make('TextButton',{Position=UDim2.new(1,-35,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=Color3.fromRGB(48,26,34),Text='×',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
 close.ZIndex=5
 local min=round(make('TextButton',{Position=UDim2.new(1,-65,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=C.card,Text='–',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
@@ -1142,11 +1189,11 @@ bind(Run.Heartbeat,function(dt)
     elapsed=0
     if gui.Enabled then
         updateClock()
-        phaseText.Text='Status: '..(bankCycle.waiting and 'BANKING ~1M · WAITING' or state.phase)
+        phaseText.Text='Status: '..(bankCycle.waiting and 'BANKING 500K · WAITING' or state.phase)
         statLabels['Bot status'].Text='Bot: '..state.phase..' / '..cfg.preset
         statLabels['Surf state'].Text='Surf state: '..tostring(Surf and Surf.State or 'unknown')
         statLabels['Speed'].Text='Speed: '..tostring(math.floor((Surf and Surf.Speed or 0)*((SurfConfig and SurfConfig.STUDS_TO_KMH) or 1)))..' km/h'
-        statLabels['Current combo'].Text='Combo: '..tostring(comboScore())..' estimated pts · x'..tostring(math.floor(Line and Line.Moves or 0))
+        statLabels['Current combo'].Text='Combo: '..tostring(comboScore())..' ('..scoreProbe.source..') · x'..tostring(math.floor(Line and Line.Moves or 0))
         statLabels['Estimated banked cash'].Text='Estimated banked cash: $'..tostring(math.floor(state.banked))
         statLabels['Cash per minute'].Text='Cash per minute: $'..tostring(math.floor(state.banked/math.max(1/60,(os.clock()-bot.sessionStart)/60)))
         statLabels['Jumps'].Text='Jumps: '..tostring(state.jumps)
@@ -1166,9 +1213,9 @@ unload=function()
     for _,c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     table.clear(connections)
     if gui then gui:Destroy() end
-    if ENV.SGW_HUB_V3 then ENV.SGW_HUB_V3=nil end
+    if ENV.SGW_HUB_V4 then ENV.SGW_HUB_V4=nil end
 end
 bind(close.MouseButton1Click,unload)
-ENV.SGW_HUB_V3={Unload=unload,Config=cfg}
+ENV.SGW_HUB_V4={Unload=unload,Config=cfg,ScoreProbe=scoreProbe,BankCycle=bankCycle}
 show('Money')
-print('[SGW HUB V2] Loaded. RightShift: UI, F1: surf bot, F2: preset.')
+print('[SGW HUB V4] Loaded. RightShift: UI, F1: surf bot, F2: preset.')
