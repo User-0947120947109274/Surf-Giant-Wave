@@ -1,4 +1,4 @@
--- Surf Giant Wave HUB V1 | standalone KHASTIFY-inspired interface
+-- Surf Giant Wave HUB V2 | Surf Pro Suite engine + KHASTIFY-inspired UI
 -- Client-side integration; game updates/server validation may affect features.
 local Players=game:GetService('Players')
 local RS=game:GetService('ReplicatedStorage')
@@ -8,7 +8,9 @@ local Tween=game:GetService('TweenService')
 local Http=game:GetService('HttpService')
 local LP=Players.LocalPlayer
 local ENV=(getgenv and getgenv()) or _G
+if ENV.SGW_HUB_V2 and ENV.SGW_HUB_V2.Unload then pcall(ENV.SGW_HUB_V2.Unload) end
 if ENV.SGW_HUB_V1 and ENV.SGW_HUB_V1.Unload then pcall(ENV.SGW_HUB_V1.Unload) end
+if ENV._SurfProSuite and ENV._SurfProSuite.Unload then pcall(ENV._SurfProSuite.Unload) end
 local live=true
 local connections={}
 local function bind(sig,fn) local c=sig:Connect(fn);table.insert(connections,c);return c end
@@ -17,7 +19,7 @@ local function loadModule(folder,name)
     if not m then return nil end
     local ok,v=pcall(require,m)
     if ok then return v end
-    warn('[SGW V1] module unavailable: '..name..' '..tostring(v))
+    warn('[SGW V2] module unavailable: '..name..' '..tostring(v))
 end
 local client=LP:WaitForChild('PlayerScripts'):WaitForChild('Client'):WaitForChild('Modules')
 local shared=RS:WaitForChild('Modules')
@@ -36,7 +38,14 @@ local Whirlpool=loadModule(shared,'Whirlpool')
 local Earn=RS:WaitForChild('Remotes'):FindFirstChild('Earn')
 local cfg={enabled=false,preset='MAX_PROFIT',amount=5000,autoMoney=false,humanize=true,autoBankX10=true,huntWhirlpool=true,semiAirTricks=true,semiAutoLand=true,semiLipAssist=true,semiSafetyAssist=true,semiBoostAssist=true,chaseEvade=true}
 local presets={'MAX_PROFIT','EPIC_PRO','SEMI_AUTO'}
-local state={phase='OFF',move=Vector2.zero,boost=false,brake=false,jump=false,override=false,airTime=0,waterTime=0,nextJump=0,lastMoney=0,banked=0,jumps=0,wipes=0,lastRating='-',lastLine=0,previousAir=false,uiVisible=true}
+local state={phase='OFF',lastMoney=0,banked=0,jumps=0,wipes=0,lastRating='-',uiVisible=true}
+-- Surf Pro Suite integration: native Controls.Move / Controls.Held overrides.
+local SurfCamera=loadModule(client,'SurfCamera')
+local TrickConfig=loadModule(shared,'TrickConfig')
+local DifficultyConfig=loadModule(shared,'DifficultyConfig')
+local CurrentField=loadModule(shared,'CurrentField')
+local MapConfig=loadModule(shared,'MapConfig')
+local PoliceConfig=loadModule(shared,'PoliceConfig')
 local originalMove=Controls and Controls.Move
 local originalHeld=Controls and Controls.Held
 local function safeCall(fn,...) if type(fn)~='function' then return nil end local ok,v=pcall(fn,...);if ok then return v end end
@@ -48,154 +57,887 @@ local function sendMoney()
     if ok then state.lastMoney=os.clock() end
     return ok
 end
-local function directionStick(world)
-    local cam=workspace.CurrentCamera
-    if not cam then return Vector2.zero end
-    local f=Vector3.new(cam.CFrame.LookVector.X,0,cam.CFrame.LookVector.Z)
-    local r=Vector3.new(cam.CFrame.RightVector.X,0,cam.CFrame.RightVector.Z)
-    if f.Magnitude<.01 or r.Magnitude<.01 then return Vector2.zero end
-    f=f.Unit;r=r.Unit
-    local v=Vector2.new(world:Dot(r),world:Dot(f))
+local bot={phase='OFF',outMove=Vector2.zero,outBoost=false,outBrake=false,outJump=false,
+    overrideMove=false,overrideBoost=false,overrideBrake=false,overrideJump=false,
+    smoothWorld=Vector3.zero,waterMode='CARVE',waterTimer=0,nextLaunchAt=0,lastJumpCall=0,
+    carveSeed=math.random()*100,surfaceRun=10,inAir=false,airElapsed=0,predAir=0,predAcc=0,
+    jumpFloatHold=0,plan=nil,prevVirtualBtn=nil,skiAxisCleared=false,playerTouchedAir=false,
+    airManualGrace=0,sessionStart=os.clock(),jumpPtsSum=0,lastLinePts=0,mythicalCount=0,
+    snapTimer=0,snapBrakeTimer=0,snapCooldown=0,snapDir=Vector3.zAxis,
+    chaseTurnDir=0,chaseTurnTime=0,chaseBreakSign=1,chaseNextMix=0,
+    police={active=false,tier=0,stamp=-100,received=-100,origin=Vector3.zero,heat=0,anyInside=false,unitCount=0,units={},beginAt=nil},
+    shark={stamp=-100,pos=Vector3.zero,vel=Vector3.zero,strike=-100}}
+local trickInternals={available=false,flip=nil,spin=nil,kinds=nil,getActive=function() return nil end}
+local function probeTrickInternals()
+    if not (debug and debug.getupvalues and Tricks and Tricks.Land and Tricks.Reset) then return end
+    local ok=pcall(function()
+        for _,v in pairs(debug.getupvalues(Tricks.Land)) do
+            if type(v)=='table' and v.angle~=nil and v.goal~=nil and v.info~=nil then
+                if v.info.front then trickInternals.flip=v elseif v.info.tilt then trickInternals.spin=v end
+            end
+        end
+        trickInternals.getActive=function()
+            for _,v in pairs(debug.getupvalues(Tricks.Land)) do
+                if type(v)=='table' and v.away~=nil and v.out~=nil and v.info~=nil then return v end
+            end
+        end
+        for _,v in pairs(debug.getupvalues(Tricks.Reset)) do
+            if type(v)=='table' and v~=trickInternals.flip and v~=trickInternals.spin and v~=Tricks and v.angle==nil and v.Count==nil and v.away==nil then
+                local isMap=true
+                for k,val in pairs(v) do if type(k)~='string' or type(val)~='boolean' then isMap=false;break end end
+                if isMap then trickInternals.kinds=v end
+            end
+        end
+        trickInternals.available=trickInternals.flip~=nil and trickInternals.spin~=nil
+    end)
+    if not ok then trickInternals.available=false end
+end
+probeTrickInternals()
+local function rules()
+    local d=DifficultyConfig[Session.Mode or 'Classic'] or DifficultyConfig.Classic
+    local t=d.tricks or {}
+    return d,{RUSH=t.RUSH or TrickConfig.RUSH,MISS=t.MISS or TrickConfig.MISS,BARELY=t.BARELY or TrickConfig.BARELY,LATE=t.LATE or TrickConfig.LATE,COAST=t.COAST or 1,RETURN=t.RETURN or TrickConfig.RETURN}
+end
+local function boardInfo()
+    local b=safeCall(Wallet.Board)
+    return b or {id='Drifter',ski=false,boat=false,ride=Surf.Gear or BoardConfig.PLAIN}
+end
+local function tiltFrame(n)
+    local cross=Vector3.yAxis:Cross(n)
+    return cross.Magnitude<.001 and CFrame.identity or CFrame.fromAxisAngle(cross.Unit,math.acos(math.clamp(n.Y,-1,1)))
+end
+local function surfaceDirToWorldWish(tangent,n)
+    local t=tangent-n*tangent:Dot(n)
+    if t.Magnitude<.001 then return Vector3.zAxis end
+    local h=tiltFrame(n):VectorToObjectSpace(t.Unit)
+    local flat=Vector3.new(h.X,0,h.Z)
+    return flat.Magnitude<.001 and Vector3.zAxis or flat.Unit
+end
+local function waveSteerPD(wave,row,z,outside,normal,vel,targetRow,kp,kd,side,zWeight)
+    local _,dr,dz=Ocean.Frame(wave,row,z,outside)
+    local ur=dr.Magnitude>.001 and dr.Unit or Vector3.new(-1,0,0)
+    local uz=dz.Magnitude>.001 and dz.Unit or Vector3.zAxis
+    local rv=vel-Vector3.new(Wave.SPEED,0,0)
+    local push=math.clamp((targetRow-row)*kp-rv:Dot(ur)*kd,-.95,.95)
+    return surfaceDirToWorldWish(ur*push+uz*(side*zWeight),normal)
+end
+local function hasOverhangAt(wave,z)
+    local stage=Ocean.At(wave,z)
+    if stage<.48 then return false end
+    if stage>=.64 then return true end
+    for _,r in ipairs({11.5,13,14.5}) do
+        local _,dr,dz=Ocean.Frame(wave,r,z,false)
+        local n=dr:Cross(dz)
+        if n.Magnitude>.001 and n.Y/n.Magnitude<-.15 then return true end
+    end
+    return false
+end
+local function clampArchSafeSteer(dir)
+    if Surf.Outside or Surf.Row<7.8 or not hasOverhangAt(Surf.Wave,Surf.Position.Z) then return dir end
+    local side=Ocean.Traits(Surf.Wave).side
+    if Surf.Row>8.85 or Surf.Normal.Y<-.05 then
+        return waveSteerPD(Surf.Wave,Surf.Row,Surf.Position.Z,false,Surf.Normal,Surf.Velocity,8.4,.90,.028,side,.88)
+    end
+    if dir.X<-.15 then return Vector3.new(.14,0,(math.abs(dir.Z)>.1 and math.sign(dir.Z) or side)*.98).Unit end
+    return dir
+end
+local function worldWishToStick(worldDir)
+    local flat=Vector3.new(worldDir.X,0,worldDir.Z)
+    if flat.Magnitude<.001 then return Vector2.zero end
+    local target=flat/math.max(1,flat.Magnitude)
+    local fwd,right
+    local ok,f,r=pcall(SurfCamera.Directions,Vector2.zero)
+    if ok and typeof(f)=='Vector3' and typeof(r)=='Vector3' and f.Magnitude>.1 and r.Magnitude>.1 then
+        fwd=Vector3.new(f.X,0,f.Z).Unit;right=Vector3.new(r.X,0,r.Z).Unit
+    else
+        local cam=workspace.CurrentCamera
+        if not cam then return Vector2.new(target.X,target.Z) end
+        local lv,rv=cam.CFrame.LookVector,cam.CFrame.RightVector
+        fwd=Vector3.new(lv.X,0,lv.Z);right=Vector3.new(rv.X,0,rv.Z)
+        fwd=fwd.Magnitude>.01 and fwd.Unit or Vector3.zAxis
+        right=right.Magnitude>.01 and right.Unit or Vector3.xAxis
+    end
+    local det=right.X*fwd.Z-right.Z*fwd.X
+    local sx,sy
+    if math.abs(det)>.001 then
+        sx=(target.X*fwd.Z-target.Z*fwd.X)/det
+        sy=(right.X*target.Z-right.Z*target.X)/det
+    else sx=target:Dot(right);sy=target:Dot(fwd) end
+    local v=Vector2.new(sx,sy)
     return v.Magnitude>1 and v.Unit or v
 end
-local function safeJump()
-    if not Surf or Surf.State~='Ride' or os.clock()<state.nextJump then return end
-    if Surf.Covered or Surf.Inside or Surf.Outside then return end
-    local ok=pcall(function() Surf.Jump() end)
-    if ok then state.nextJump=os.clock()+.6 end
-end
-local function surfStep(dt)
-    if not cfg.enabled or not Controls or not Surf or not Ride or not Ocean then state.override=false;state.phase=cfg.enabled and 'MODULES UNAVAILABLE' or 'OFF';return end
-    if Surf.State=='Wipe' or Surf.State=='Walk' or Ride.Paused or (Session and Session.Choosing) then
-        state.override=false;state.phase='PAUSED / RECOVERING';return
-    end
-    local semi=cfg.preset=='SEMI_AUTO'
-    local air=Surf.State=='Air'
-    local move=Vector2.zero
-    local boost=false
-    local brake=false
-    local jump=false
-    if air then
-        if not state.previousAir then state.airTime=0;state.jumps+=1 end
-        state.airTime+=dt
-        local left=tonumber(Surf.Left) or 0
-        state.phase='AIR · '..string.format('%.1fs',left)
-        if semi and not cfg.semiAirTricks then
-            state.override=false
-            state.previousAir=true
-            return
-        end
-        -- Conservative airborne control. The source script's debug-upvalue
-        -- trick solver is not reproduced here; avoid unfinished rotations.
-        if left>.9 and state.airTime>.12 and state.airTime<.5 then
-            boost=(cfg.preset=='EPIC_PRO' or cfg.preset=='MAX_PROFIT')
-        end
-        if left<.65 and cfg.semiAutoLand then move=Vector2.zero;boost=false end
-    elseif Surf.State=='Ride' then
-        state.waterTime+=dt
-        local pos=Surf.Position
-        local wave=Surf.Wave
-        local side=1
-        local ok,traits=pcall(function() return Ocean.Traits(wave) end)
-        if ok and traits and traits.side then side=traits.side end
-        local row=tonumber(Surf.Row) or 7
-        local speed=tonumber(Surf.Speed) or 0
-        local boostLevel=tonumber(Ride.Boost) or 0
-        local covered=Surf.Covered or Surf.Inside
-        local target=Vector3.new(.10,0,side)
-        if semi then
-            state.override=false
-            state.phase='MANUAL RIDE'
-            if cfg.semiSafetyAssist and covered then
-                state.phase='TUBE SAFETY'
-                local x=(row>9.2 and .55) or (row<8.1 and -.5) or 0
-                state.move=directionStick(Vector3.new(x,0,side).Unit)
-                state.boost=false;state.brake=false;state.jump=false
-                state.override=true
-            elseif cfg.semiLipAssist and row>10.6 and speed>75 then
-                safeJump()
-            end
-            state.previousAir=false
-            return
-        end
-        if covered then
-            state.phase='TUBE EXIT'
-            target=Vector3.new(row>9 and .65 or (row<8.1 and -.45 or .08),0,side).Unit
-            boost=boostLevel>.2 and row>8.1 and row<9.2
-        elseif Surf.Outside then
-            state.phase='RECOVER FACE'
-            target=Vector3.new(.3,0,side).Unit
-            boost=boostLevel>.35
+local function predictAirTime()
+    local diff=rules()
+    local air=SurfConfig.AIR
+    local grav=(diff.air and diff.air.GRAVITY) or air.GRAVITY
+    local hang=(diff.air and diff.air.HANG) or air.HANG
+    local rise=(diff.air and diff.air.FLOAT) or air.FLOAT
+    local gear=Surf.Gear or BoardConfig.PLAIN
+    local jet=gear.jet~=nil
+    local float=jet and 1 or (1-(1-(gear.float or 1))*.75)
+    local riseFloat=jet and .96 or (1-(1-rise)*.75)
+    local pos=Surf.Position
+    local vel=Surf.Velocity-Vector3.new(Wave.SPEED,0,0)
+    for i=1,160 do
+        local y=vel.Y;local g=grav
+        if jet then if y>0 then g*=riseFloat end
         else
-            local points=(Line and tonumber(Line.Points)) or 0
-            local moves=(Line and tonumber(Line.Moves)) or 0
-            local limit=(SurfConfig and SurfConfig.LINE and SurfConfig.LINE.most) or 10
-            if cfg.preset=='MAX_PROFIT' and cfg.autoBankX10 and moves>=limit and points>=25000 then
-                state.phase='BANK x'..tostring(moves)
-                target=Vector3.new(.15,0,side).Unit
-                boost=false
-            else
-                local t=os.clock()
-                local targetRow=cfg.preset=='EPIC_PRO' and 5.0 or 6.0
-                if row>targetRow+1.4 and state.waterTime%4<1.7 then
-                    state.phase='JUMP SETUP'
-                    target=Vector3.new(.8,0,side*.55).Unit
-                elseif row<10.5 and state.waterTime%4>=1.7 then
-                    state.phase='LIP CLIMB'
-                    target=Vector3.new(-.85,0,side*.5).Unit
-                else
-                    state.phase='SURF CARVE'
-                    target=Vector3.new(math.sin(t*.7)*.23,0,side).Unit
-                end
-                if row>10.2 and speed>65 and state.waterTime%4>=1.7 then safeJump() end
-                boost=boostLevel>.2 and speed<150
-            end
+            if math.abs(y)<air.HANG_SPEED then g*=hang end
+            if y>0 then g*=riseFloat end
+            g*=float
         end
-        if cfg.huntWhirlpool and Whirlpool and not covered and not Surf.Outside then
-            local okW,wp=pcall(function() return Whirlpool.At(Ocean) end)
-            if okW and wp and wp.gain and wp.gain>=.68 and wp.drift and wp.z then
-                local wx=safeCall(Ocean.Undrift,wp.drift,pos.X)
-                if wx then
-                    local d=Vector3.new(wx-pos.X,0,wp.z-pos.Z)
-                    if d.Magnitude>5 and d.Magnitude<700 then target=d.Unit;state.phase='WHIRLPOOL HUNT' end
-                end
-            end
-        end
-        if cfg.humanize then target=(target+Vector3.new(math.noise(os.clock()*.6,3)*.025,0,0)).Unit end
-        move=directionStick(target)
-    else
-        state.override=false;state.phase='WAITING';state.previousAir=false;return
+        vel-=Vector3.new(0,g*.035,0)
+        pos+=vel*.035
+        local t=i*.035
+        local w=Ocean.WaveAt(pos.X)
+        local peel=Ocean.Traits(w).side*Wave.PEEL*t
+        local _,_,clearance=Ocean.Probe(pos-Vector3.new(0,0,peel),Surf.Outside)
+        if clearance<=3.2 then return math.max(0,t-.035) end
     end
-    state.move=move;state.boost=boost;state.brake=brake;state.jump=jump;state.override=true
-    state.previousAir=air
+    return 5.5
+end
+local function isLaunchTrajectorySafe()
+    local pos=Surf.Position
+    local _,crossings=Ocean.Crossings(pos.X,pos.Z)
+    for _,c in ipairs(crossings) do if not c.sky and c.y>pos.Y+1.5 then return false end end
+    local diff=rules();local air=SurfConfig.AIR
+    local grav=(diff.air and diff.air.GRAVITY) or air.GRAVITY
+    local gear=Surf.Gear or BoardConfig.PLAIN
+    local jumpMult=gear.jump or 1;local jetMult=1
+    if gear.jet then
+        local t=math.clamp(((Surf.Speed or 0)-5)/(gear.jet.plane-5),0,1)
+        jetMult=gear.jet.jumpMin+(gear.jet.jumpMax-gear.jet.jumpMin)*t*t*(3-2*t)
+    end
+    local impulse=(Surf.Normal*.4+Vector3.new(0,.6,0)).Unit*SurfConfig.JUMP.SPEED*jumpMult*jetMult
+    local vel=Surf.Velocity+impulse
+    local soft=air.RISE.soft
+    local span=air.RISE.most*(.5+.5*jumpMult)-soft
+    if vel.Y>soft and span>0 then vel=Vector3.new(vel.X,soft+span*(1-math.exp(-(vel.Y-soft)/span)),vel.Z) end
+    local rv=vel-Vector3.new(Wave.SPEED,0,0)
+    local p=pos+Surf.Normal*.5
+    for i=1,9 do
+        rv-=Vector3.new(0,grav*.06,0);p+=rv*.06
+        if i>=2 then
+            local t=i*.06;local w=Ocean.WaveAt(p.X)
+            local shift=p.Z-Ocean.Traits(w).side*Wave.PEEL*t
+            local _,cr=Ocean.Crossings(p.X,shift)
+            for _,c in ipairs(cr) do if not c.sky and c.y>p.Y-2 and c.y<p.Y+8 then return false end end
+            local pw,pr,clear=Ocean.Probe(Vector3.new(p.X,p.Y,shift),Surf.Outside)
+            if clear<=1.5 then
+                local _,dr,dz=Ocean.Frame(pw,pr,shift,Surf.Outside)
+                local n=dr:Cross(dz)
+                if n.Magnitude>.001 and n.Y/n.Magnitude<-.18 then return false end
+            end
+        end
+    end
+    return true
+end
+local function safeJumpTrigger()
+    local now=os.clock()
+    if now-bot.lastJumpCall>.22 and Surf.State=='Ride' and isLaunchTrajectorySafe() then
+        bot.lastJumpCall=now;Surf.Jump();return true
+    end
+    return false
+end
+local function gameplayActive()
+    if Ride.Paused or Session.Choosing or Ride.HeldAtStart or Surf.State=='Walk' or Surf.State=='Wipe' then return false end
+    local ctx=RS:FindFirstChild('InputContexts')
+    if ctx then for _,name in ipairs({'Garage','Shop','Settings','Difficulty','Film'}) do
+        local x=ctx:FindFirstChild(name)
+        if x and x.Enabled then return false end
+    end end
+    return true
+end
+local function buildAirPlan(preset,board,tLeft)
+    local offshore=board.id=='Offshore'
+    local ski=board.ski==true and not offshore
+    local mode=Session.Mode or 'Classic';local epic=preset=='EPIC_PRO'
+    local spinDir=math.random()<.5 and 1 or -1
+    local flipDir=math.random()<.72 and -1 or 1
+    local queue
+    if ski then queue={
+        {btn='Stunt',dir=Vector2.new(0,1),name='HANDSTAND'},
+        {btn='Stunt',dir=Vector2.zero,name='SKI SUPERMAN'},
+        {btn='Stunt',dir=Vector2.new(1,0),name='CLIFFHANGER'},
+        {btn='Grab',dir=Vector2.new(0,-1),name='HEEL CLICKER'},
+        {btn='Stunt',dir=Vector2.new(0,-1),name='LAID BACK'},
+        {btn='Grab',dir=Vector2.new(-1,0),name='LEFT CAN CAN'},
+        {btn='Stunt',dir=Vector2.new(-1,0),name='NAC NAC'},
+        {btn='Grab',dir=Vector2.new(0,1),name='NO HANDER'},
+        {btn='Grab',dir=Vector2.new(1,0),name='RIGHT CAN CAN'}}
+    elseif offshore then queue={
+        {btn='Grab',dir=Vector2.new(0,-1),name='TAIL PRESS',pitch=true,dur=.79},
+        {btn='Grab',dir=Vector2.new(0,1),name='BOW DIP',pitch=true,dur=.76}}
+    else queue={
+        {btn='Stunt',dir=Vector2.zero,name='SUPERMAN'},
+        {btn='Stunt',dir=Vector2.new(0,-1),name='STARFISH'},
+        {btn='Stunt',dir=Vector2.new(spinDir,0),name='BOARD SPIN',turn=true,dur=board.id=='Hydrofoil' and .51 or .46},
+        {btn='Grab',dir=Vector2.new(-1,0),name='METHOD'},
+        {btn='Stunt',dir=Vector2.new(0,1),name='ROCKET'},
+        {btn='Grab',dir=Vector2.new(1,0),name='STALEFISH'},
+        {btn='Grab',dir=Vector2.new(0,1),name='NOSE GRAB'},
+        {btn='Grab',dir=Vector2.new(0,-1),name='TAIL GRAB'},
+        {btn='Grab',dir=Vector2.zero,name='INDY'},
+        {btn='Stunt',dir=Vector2.zero,name='SUPERMAN 2'}} end
+    return {isOffshore=offshore,isSki=ski,spinDir=spinDir,flipDir=flipDir,didKickflip=not offshore and tLeft<2.15,
+        queue=queue,queueIdx=1,axisMargin=mode=='Realistic' and .21 or (mode=='Hard' and .16 or .12),
+        holdReleaseLeft=mode=='Realistic' and .42 or (mode=='Hard' and .36 or .32),
+        minHoldStart=TrickConfig.HOLD_LEAST+TrickConfig.OUT+(mode=='Realistic' and .24 or .18),
+        rapidChain=true,wantDoubleKick=epic and mode~='Realistic' and tLeft>2.5}
+end
+local function realAxisTime(rem,infoTime,rush,starting,realistic)
+    local speed=360/infoTime*math.max(1,rush)
+    return math.max(0,rem-32)/speed+math.clamp(rem/32,0,1)*(realistic and .17 or .12)+(starting and .06 or 0)
+end
+local function computeAirControls(dt,preset,board,userMove,userBoost,userBrake,userJump)
+    local _,tRules=rules();local mode=Session.Mode or 'Classic';local realistic=mode=='Realistic'
+    local gameLeft=Surf.Left or 0;local gear=Surf.Gear or BoardConfig.PLAIN
+    local realLeft=(not gear.jet and (gear.float or 1)<.96) and bot.predAir or math.min(gameLeft,bot.predAir)
+    local plan=bot.plan
+    if not plan then plan=buildAirPlan(preset,board,realLeft);bot.plan=plan end
+    local semi=preset=='SEMI_AUTO';local rush=tRules.RUSH
+    if plan.isOffshore then rush=math.min(TrickConfig.HULL.rush,rush) end
+    local flip=trickInternals.available and trickInternals.flip or nil
+    local spin=trickInternals.available and trickInternals.spin or nil
+    local active=trickInternals.available and trickInternals.getActive() or nil
+    local fr=flip and math.abs(flip.goal-flip.angle) or 0
+    local sr=spin and math.abs(spin.goal-spin.angle) or 0
+    local ft=flip and flip.info.time or (plan.isOffshore and TrickConfig.HULL.flip or (plan.isSki and .97 or TrickConfig.FLIP.time))
+    local st=spin and spin.info.time or (plan.isOffshore and TrickConfig.HULL.spin or (plan.isSki and TrickConfig.JET_SPIN.time or TrickConfig.SPIN.time))
+    if active and active.button=='Jump' then plan.didKickflip=true end
+    if semi then
+        if userMove.Magnitude>.4 or userBoost or userBrake then bot.playerTouchedAir=true;bot.airManualGrace=.25
+        else bot.airManualGrace=math.max(0,bot.airManualGrace-dt) end
+    end
+    local function solveAxis(ax,rem,t,wantLap)
+        if not ax or rem<=.5 then return 0,false end
+        local hold=-ax.way
+        if plan.isOffshore then
+            local mod=math.abs(ax.angle)%360
+            if mod>180 and realLeft>realAxisTime(360-mod,t,rush,false,realistic)+.14 then return hold,true end
+            return 0,false
+        end
+        local autoQueue=rem<115 and gameLeft>(rem/360+1)*t*TrickConfig.SAFE-.06
+        local extra=wantLap and realLeft>realAxisTime(rem+360,t,rush,false,realistic)+plan.axisMargin
+        if not extra then
+            if autoQueue then return 0,false end
+            local rate=math.max(ax.rate or 0,360/t*rush)
+            local stop=math.clamp(rate*math.max(dt,.025)*2.1+10,24,38)
+            if rem<=stop then return 0,false end
+        end
+        return hold,true
+    end
+    local flipNeed=fr>1 and realAxisTime(fr,ft,rush,false,realistic)+.13 or 0
+    local spinNeed=sr>1 and realAxisTime(sr,st,rush,false,realistic)+.13 or 0
+    local activeNeed=0
+    if active then
+        if active.info and active.info.turn then
+            activeNeed=math.max(0,(active.goal or 360)-(active.angle or 0))/360*(active.info.time or .5)/math.max(1,rush)+.18
+        else activeNeed=TrickConfig.OUT+.18 end
+    end
+    local landing=realLeft<=math.max(plan.holdReleaseLeft,flipNeed+.05,spinNeed+.05,activeNeed+.05)
+        and (fr>.5 or sr>.5 or active~=nil or realLeft<=.42)
+    if semi and ((not cfg.semiAirTricks) or (bot.playerTouchedAir and bot.airManualGrace>0)) then
+        if not (cfg.semiAutoLand and landing and Tricks.Busy) then return nil end
+    end
+    if bot.airElapsed<.035 then return {move=Vector2.zero,boost=false,brake=false,jump=false} end
+    if plan.isSki and not bot.skiAxisCleared then
+        bot.skiAxisCleared=true
+        return {move=Vector2.zero,boost=false,brake=false,jump=false}
+    end
+    if not trickInternals.available then
+        bot.phase='SAFE AIR [EST]'
+        return {move=Vector2.zero,boost=realLeft>=.65 and bot.airElapsed>.15 and bot.airElapsed<.48 and realLeft>.85,brake=false,jump=false}
+    end
+    local function floatJump(want)
+        if want then bot.jumpFloatHold+=dt;return true end
+        local benefit=not gear.jet and ((gear.float or 1)<.98 or Surf.Velocity.Y>8)
+        if not benefit or (active and active.button=='Jump') then bot.jumpFloatHold=0;return false end
+        if active then bot.jumpFloatHold=0;return true end
+        if bot.jumpFloatHold<.082 then bot.jumpFloatHold+=dt;return true end
+        bot.jumpFloatHold=0;return false
+    end
+    if landing then
+        bot.phase='MYTHICAL LAND'
+        local my=select(1,solveAxis(flip,fr,ft,false))
+        local mx=select(1,solveAxis(spin,sr,st,false))
+        local brake=false
+        if plan.isOffshore and active and active.away and not active.info.pitch then
+            local mod=(active.angle or 0)%360
+            if mod>180 and realLeft>(360-mod)/360*active.info.time+.12 then brake=true end
+        end
+        if not Tricks.Busy and mx==0 and my==0 then
+            local side=Ocean.Traits(Surf.Wave).side
+            local stick=worldWishToStick(Vector3.new(.72,0,side*.69).Unit)
+            if stick.Magnitude>.30 then stick=stick.Unit*.30 end
+            mx,my=stick.X,stick.Y
+        end
+        return {move=Vector2.new(mx,my),boost=false,brake=brake,jump=(Tricks.Busy or fr>3 or sr>3 or active~=nil) and floatJump(false) or false}
+    end
+    local kinds=Tricks.Kinds or 0
+    local score=math.round((Tricks.Points or 0)*(1+TrickConfig.VARIETY*math.max(0,kinds-1)))
+    bot.phase=('%dk %.1fK AIR'):format(kinds,score/1000)
+    local block=plan.isOffshore and active and active.button~='Jump'
+    local canFlip=not block and fr<=.5 and realLeft>realAxisTime(360,ft,rush,true,realistic)+plan.axisMargin
+    local canSpin=not block and sr<=.5 and realLeft>realAxisTime(360,st,rush,true,realistic)+plan.axisMargin
+    local ay,ax=0,0
+    if not block then
+        if fr>.5 then ay=select(1,solveAxis(flip,fr,ft,true))
+        elseif canFlip then ay=(flip and math.abs(flip.angle)>=700) and -plan.flipDir or plan.flipDir end
+        if sr>.5 then ax=select(1,solveAxis(spin,sr,st,true))
+        elseif canSpin then ax=plan.spinDir end
+    end
+    local boost,brake,jump=false,false,false
+    local mx,my=ax,ay
+    if active and active.away then
+        local info=active.info
+        if active.button=='Jump' then
+            local need=info.time/math.max(1,rush)+info.catch+plan.axisMargin
+            jump=plan.wantDoubleKick and active.count<1 and realLeft>need
+        elseif info.turn then
+            if plan.isOffshore and not info.pitch then brake=true end
+        else
+            local more=plan.queueIdx<=#plan.queue and realLeft>plan.minHoldStart+.32
+            local keep=not(plan.rapidChain and more) and realLeft>plan.holdReleaseLeft and active.time<1.15
+            if keep then boost=active.button=='Stunt';brake=active.button=='Grab' end
+        end
+    else
+        local kf=plan.isOffshore and TrickConfig.HULL.roll or TrickConfig.KICKFLIP
+        local hold=plan.isOffshore and .14 or kf.hold
+        local need=hold+(kf.time+kf.pop*.5)/math.min(kf.rush or 1.35,rush)+kf.catch+plan.axisMargin+.05
+        if not active and not plan.isSki and not plan.didKickflip and realLeft>need then jump=true
+        elseif plan.queueIdx<=#plan.queue then
+            local chosen,idx
+            for i=plan.queueIdx,#plan.queue do
+                local item=plan.queue[i]
+                local needTime=(item.turn or item.pitch) and ((item.dur or .5)/math.max(1,rush)+TrickConfig.OUT+plan.axisMargin) or plan.minHoldStart
+                if realLeft>needTime and gameLeft>TrickConfig.NEEDS+.03 then
+                    local dx,dy=item.dir.X,item.dir.Y
+                    local xs=math.abs(dx)<=TrickConfig.STICK or sr>22 or canSpin
+                    local ys=math.abs(dy)<=TrickConfig.STICK or fr>22 or canFlip
+                    if plan.isOffshore then xs=fr<1 and sr<1;ys=xs end
+                    if xs and ys then
+                        if bot.prevVirtualBtn~=item.btn then chosen=item;idx=i end
+                        break
+                    end
+                end
+            end
+            if chosen then
+                local dx,dy=chosen.dir.X,chosen.dir.Y
+                if math.abs(dx)<.1 and math.abs(dy)<.1 then mx,my=0,0
+                elseif math.abs(dx)>math.abs(dy) then mx=math.sign(dx)*.86;my=ay~=0 and math.sign(ay)*.5 or 0
+                else my=math.sign(dy)*.86;mx=ax~=0 and math.sign(ax)*.5 or 0 end
+                boost=chosen.btn=='Stunt';brake=chosen.btn=='Grab'
+                plan.queueIdx=idx+1
+            end
+        end
+    end
+    jump=floatJump(jump)
+    local move=Vector2.new(mx,my)
+    if move.Magnitude>1 then move=move.Unit end
+    bot.prevVirtualBtn=boost and 'Stunt' or (brake and 'Grab' or nil)
+    return {move=move,boost=boost,brake=brake,jump=jump}
+end
+local waveSpeedVec=Vector3.new(Wave.SPEED,0,0)
+local function getPredictedPoliceUnits()
+    local pol=bot.police
+    if not (PoliceConfig and pol.active and os.clock()-pol.received<1.1) then return nil end
+    local myPos=Surf.Position
+    local dtPkt=Ocean.Time-pol.stamp
+    local ux=Ocean.Undrift(pol.origin.X,myPos.X)
+    local origin=Vector3.new(ux,0,pol.origin.Z)
+    local list={}
+    for i=1,pol.unitCount do
+        local u=pol.units[i]
+        if u and not u.retiring then
+            local base=origin+u.offset-waveSpeedVec*dtPkt
+            local pos,vel=PoliceConfig.Predict(u,base,dtPkt)
+            local dx=pos.X-myPos.X
+            local wx=myPos.X+(dx-Ocean.LOOP*math.round(dx/Ocean.LOOP))
+            table.insert(list,{i=u.i,pos=Vector3.new(wx,0,pos.Z),vel=Vector3.new(vel.X,0,vel.Z),radius=PoliceConfig.Radius(u.i),
+                inside=u.inside,safe=u.safe,air=u.air,isHeli=u.i==5,isRIB=u.i==4})
+        end
+    end
+    return list
+end
+local function computePoliceEscapeVector(dt,units,side)
+    local pos=Vector3.new(Surf.Position.X,0,Surf.Position.Z)
+    local vel=Vector3.new(Surf.Velocity.X,0,Surf.Velocity.Z)
+    local fwd=Surf.Heading();local pol=bot.police
+    local arch=hasOverhangAt(Surf.Wave,Surf.Position.Z)
+    bot.snapTimer=math.max(0,bot.snapTimer-dt)
+    bot.snapBrakeTimer=math.max(0,bot.snapBrakeTimer-dt)
+    bot.snapCooldown=math.max(0,bot.snapCooldown-dt)
+    local turn=Surf.Turn or 0
+    local sign=math.abs(turn)>.25 and math.sign(turn) or 0
+    if sign~=0 and sign==bot.chaseTurnDir then bot.chaseTurnTime+=dt
+    else bot.chaseTurnDir=sign;bot.chaseTurnTime=0 end
+    local now=os.clock()
+    if now>=bot.chaseNextMix then
+        bot.chaseNextMix=now+(math.random()<.5 and (.65+math.random()*.45) or (1.75+math.random()*.9))
+        bot.chaseBreakSign=-bot.chaseBreakSign
+    end
+    local margin=999;local nearest=999;local pack=Vector3.zero;local weight=0;local fast=0
+    for _,u in ipairs(units) do
+        local d=(pos-u.pos).Magnitude
+        margin=math.min(margin,d-u.radius);nearest=math.min(nearest,d)
+        if not u.safe and d<115 then
+            local w=(u.isHeli and 1.65 or (u.isRIB and 1.4 or 1))*(120/math.max(20,d))
+            pack+=u.vel*w;weight+=w
+            if d-u.radius<30 and u.vel.Magnitude>80 then fast+=1 end
+        end
+    end
+    local speed=math.clamp(vel.Magnitude,120,250)
+    local nearEdge=math.abs(pos.Z)>MapConfig.CALM[1]-320
+    local function score(dir,hard)
+        local total=0
+        for _,u in ipairs(units) do
+            local w=u.safe and .45 or (u.isHeli and 1.6 or (u.isRIB and 1.35 or 1))
+            local m1=((pos+dir*(speed*.30))-(u.pos+u.vel*.30)).Magnitude-u.radius
+            local d2=((pos+dir*(speed*.65))-(u.pos+u.vel*.65)).Magnitude
+            local m2=d2-u.radius
+            if m1<40 then total-=w*(40-m1)^2*.25 end
+            if m2<54 then total-=w*(54-m2)^2*.16 end
+            total+=w*math.min(d2,130)*.6
+            if (pos-u.pos).Magnitude<90 and u.vel.Magnitude>75 then total-=dir:Dot(u.vel.Unit)*62*w end
+        end
+        if not hard then total+=dir.Z*side*14+dir:Dot(fwd)*10 end
+        if bot.chaseTurnTime>.95 and bot.chaseTurnDir~=0 and fwd:Cross(dir).Y*bot.chaseTurnDir>.15 then total-=130 end
+        total+=dir:Dot(Vector3.new(-fwd.Z,0,fwd.X)*bot.chaseBreakSign)*10
+        if nearEdge and dir.Z*math.sign(pos.Z)>0 then total-=180 end
+        if Surf.Outside and Surf.Row<7.5 and dir.X<-.25 then total-=180 end
+        if not Surf.Outside and arch and Surf.Row>7.8 and dir.X<-.2 then total-=240 end
+        return total
+    end
+    if bot.snapTimer<=0 and bot.snapCooldown<=0 and (fast>0 or pol.anyInside or margin<26) and weight>0 then
+        local avg=pack.Magnitude>1 and pack.Unit or fwd
+        local best=-avg;local bestScore=-1e9
+        for k=0,15 do
+            local a=k*math.pi*2/16
+            local dir=Vector3.new(math.cos(a),0,math.sin(a))
+            local s=score(dir,true)-dir:Dot(avg)*90
+            if s>bestScore then bestScore=s;best=dir end
+        end
+        bot.snapDir=best;bot.snapTimer=.72+math.random()*.24;bot.snapCooldown=1.2+math.random()*.5
+        if fwd:Dot(best)<.15 and vel.Magnitude>100 then bot.snapBrakeTimer=.14 end
+    end
+    local best;local brake=false
+    if bot.snapTimer>0 then
+        best=bot.snapDir;brake=bot.snapBrakeTimer>0 and fwd:Dot(best)<.35
+    else
+        best=Vector3.new(0,0,side);local top=-1e9
+        for k=0,15 do
+            local a=k*math.pi*2/16;local dir=Vector3.new(math.cos(a),0,math.sin(a))
+            local s=score(dir,false)
+            if s>top then top=s;best=dir end
+        end
+    end
+    best=clampArchSafeSteer(best)
+    local jump=bot.surfaceRun>=1.2 and not Surf.Covered and not Surf.Inside and not Surf.Outside and Surf.Speed>48 and not brake
+        and (pol.anyInside or pol.heat>.08 or margin<26 or (Ride.Boost<.4 and margin<65))
+    local boost=not brake and Ride.Boost>.05 and (bot.snapTimer>0 or pol.anyInside or pol.heat>.04 or margin<65 or Ride.Boost>.42)
+    return best,boost,brake,jump,margin,nearest
+end
+local function tubeSafety()
+    local pos=Surf.Position;local _,crossings=Ocean.Crossings(pos.X,pos.Z)
+    local clear=999
+    for _,c in ipairs(crossings) do
+        if not c.sky and c.row>10.5 and c.y>pos.Y-.5 then clear=math.min(clear,c.y-pos.Y) end
+    end
+    local lip=Ocean.Point(Surf.Wave,15.2,pos.Z)
+    return clear,lip.X-SurfConfig.TUBE.wall-pos.X
+end
+local function whirlpoolTarget()
+    if not cfg.huntWhirlpool then return nil end
+    local wp=Whirlpool.At(Ocean)
+    if not wp or wp.gain<.68 then return nil end
+    local wx=Ocean.Undrift(wp.drift,Surf.Position.X)
+    local pos=Vector3.new(wx,0,wp.z)
+    local dist=(Vector3.new(Surf.Position.X,0,Surf.Position.Z)-pos).Magnitude
+    if dist<950 then return wp,pos,dist end
+end
+local function computeWaterFullAuto(dt,preset,board)
+    local diff=rules();local impact=diff.impact
+    local pos=Surf.Position;local vel=Surf.Velocity;local normal=Surf.Normal
+    local wave=Surf.Wave;local row=Surf.Row;local outside=Surf.Outside
+    local stage,along,kind=Surf.Where()
+    local side=Ocean.Traits(wave).side
+    local hasTube=kind and kind.tube~=nil
+    local edge=math.abs(pos.Z)>MapConfig.CALM[1]-420
+    local gear=Surf.Gear or BoardConfig.PLAIN
+    local maxBoost=SurfConfig.WATER.BOOST*gear.speed*gear.boost
+    local profit=preset=='MAX_PROFIT'
+    local arch=hasOverhangAt(wave,pos.Z)
+    local archAhead=hasOverhangAt(wave,pos.Z+side*42)
+    local clean=not arch and not archAhead
+    bot.waterTimer+=dt
+    if cfg.chaseEvade and LP:GetAttribute('SharkTier') then
+        if Surf.Covered or Surf.Inside then
+            bot.waterMode='TUBE';bot.phase='CHASE TUBE EXIT'
+            local safe=(row>9.4 or normal.Y<-.15) and 8.55 or (row<8.15 and 8.7 or 8.55)
+            local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,safe,.92,.026,side,1)
+            return dir,Ride.Boost>.08 and row>=8.2 and row<=9.1 and normal.Y>0,false
+        end
+        local units=getPredictedPoliceUnits()
+        if units and #units>0 then
+            bot.waterMode='CHASE_EVADE'
+            local dir,boost,brake,jump,_,dist=computePoliceEscapeVector(dt,units,side)
+            bot.phase=bot.snapTimer>0 and ('SNAP JUKE H:%d%%'):format(math.round(bot.police.heat*100))
+                or ('POL %du H:%d%% %dm'):format(#units,math.round(bot.police.heat*100),math.round(dist))
+            if jump then safeJumpTrigger() end
+            return dir,boost,brake
+        elseif Ocean.Time-bot.shark.stamp<1.2 then
+            local strike=bot.shark.strike-Ocean.Time
+            if strike>-.2 and strike<1.1 then
+                bot.waterMode='CHASE_EVADE';bot.phase='SHARK EVADE'
+                local toMe=Vector3.new(pos.X-bot.shark.pos.X,0,pos.Z-bot.shark.pos.Z)
+                local sd=Vector3.new(bot.shark.vel.X,0,bot.shark.vel.Z)
+                sd=sd.Magnitude>1 and sd.Unit or Vector3.new(0,0,side)
+                local perp=Vector3.new(-sd.Z,0,sd.X)
+                if toMe:Dot(perp)<0 then perp=-perp end
+                if strike<.28 and strike>-.05 and Surf.Speed>52 and not outside then safeJumpTrigger() end
+                return clampArchSafeSteer((perp*.85+Vector3.new(.25,0,side*.4)).Unit),Ride.Boost>.08,false
+            end
+        end
+    end
+    if Ocean.Island and Ocean.Island.Active then
+        local dz=pos.Z-Ocean.Island.Z;local dx=Ocean.Drift(pos.X)
+        if math.abs(dz)<Ocean.Island.ReachZ+180 and math.abs(dx)<Ocean.Island.SheetX+180 then
+            bot.phase='ISLAND AVOID'
+            return Vector3.new(dx>=0 and .65 or -.65,0,dz>=0 and 1 or -1).Unit,Ride.Boost>.25,false
+        end
+    end
+    if edge and pos.Z*side>0 then
+        bot.waterMode='SWITCH_WAVE';bot.phase='WAVE SWITCH'
+        return Vector3.new(row<12 and -.82 or -.92,0,-math.sign(pos.Z)*.55).Unit,Ride.Boost>.2,false
+    end
+    local nearTube=hasTube and stage>=.72 and along>kind.tube-25 and along<55 and not outside
+    if Surf.Covered or Surf.Inside or nearTube then
+        bot.waterMode='TUBE'
+        local _,wall=tubeSafety()
+        local room=along-((kind and kind.tube) or -280)
+        local banking=profit and cfg.autoBankX10 and Line.Moves>=SurfConfig.LINE.most and Line.Points>=25000
+        local danger=room<155 or stage>1.02 or (impact and wall<20)
+        local saving=Line.Points>0 and Line.Left<.45 and Surf.Covered and Ride.TubeTime<1.12 and not danger
+        local enough=not saving and ((profit and ((Ride.TubeTime<.35 and Ride.Boost>.3) or Ride.TubeTime>=1.12))
+            or (Ride.TubeTime>1.8 and Ride.Boost>.75))
+        local exit=banking or danger or enough
+        if row>9.45 or normal.Y<-.15 then
+            bot.phase='TUBE ROOF GUARD'
+            return waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.5,.95,.028,side,.8),false,false
+        end
+        if row<8.15 then
+            bot.phase='TUBE LIFT >8'
+            return waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.65,.88,.02,side,.82),false,false
+        end
+        bot.phase=exit and ('TUBE EXIT %.1fs'):format(Ride.TubeTime) or ('TUBE SAFE %.1fs'):format(Ride.TubeTime)
+        local zw=exit and 1 or math.clamp(.92-(along+75)*.0018,.68,1)
+        local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.55,.68,.025,side,zw)
+        local boost=exit and Ride.Boost>.1 and row>=8.25 and row<=9.05 and normal.Y>0 and vel.Y<10 and math.abs(vel.X-Wave.SPEED)<20
+        return dir,boost,false
+    end
+    if outside then
+        bot.phase='RECOVER FACE'
+        if row>14 then return waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.2,.45,.015,side,.85),Ride.Boost>.35,false end
+        return Vector3.new(.18,0,side*.98).Unit,Ride.Boost>.25,false
+    end
+    if profit and cfg.autoBankX10 and Line.Moves>=SurfConfig.LINE.most and Line.Points>=25000 then
+        bot.waterMode='BANK_SAFE'
+        bot.phase=('BANK x%d (%.1fs)'):format(Line.Moves,Line.Left*SurfConfig.LINE.time)
+        local target=8.35+math.sin(Ocean.Time*.8+bot.carveSeed)*.2
+        local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,target,.58,.024,side,.96)
+        local boost=hasTube and along<60 and Ride.Boost>.2 and row>=8.2 and row<=8.9
+        return clampArchSafeSteer(dir),boost,false
+    end
+    local wp,wpPos,wpDist=whirlpoolTarget()
+    if wp then
+        bot.waterMode='VORTEX';bot.phase=('VORTEX x%.2f'):format(wp.spec.bonus)
+        local center=wpPos-Vector3.new(pos.X,0,pos.Z)
+        if wpDist>wp.radius*.88 then return clampArchSafeSteer(center.Unit),Ride.Boost>.15,false end
+        local radial=(-center).Unit;local tangent=Vector3.new(-radial.Z,0,radial.X)*wp.sign
+        return (tangent*.78-radial*.62).Unit,false,false
+    end
+    local urgent=Line.Points>0 and Line.Left<.36 and (Line.Moves<SurfConfig.LINE.most or not profit)
+    if urgent and arch then
+        bot.waterMode='CARVE';bot.phase='TROUGH SAVE'
+        if row<=5.6 and Surf.Speed>55 then safeJumpTrigger() end
+        return waveSteerPD(wave,row,pos.Z,outside,normal,vel,4.5,.85,.015,side,.9),Ride.Boost>.08,false
+    end
+    if bot.waterMode~='BOTTOM_TURN' and bot.waterMode~='CLIMB_LIP' then
+        local ready=profit and Ride.Boost>.08 or Ride.Boost>.22
+        if clean and (urgent or (ready and os.clock()>=bot.nextLaunchAt)) then
+            bot.waterMode=(row<=6.2 and Surf.Speed>=maxBoost*.78) and 'CLIMB_LIP' or 'BOTTOM_TURN'
+            bot.waterTimer=0
+        end
+    end
+    if bot.waterMode=='BOTTOM_TURN' then
+        if not clean then bot.waterMode='CARVE'
+        else
+            bot.phase=profit and 'PROFIT SETUP' or 'MEGA SETUP'
+            local target=profit and 5 or 4.7
+            local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,target,.65,.012,side,.86)
+            local need=profit and maxBoost*.82 or maxBoost*.85
+            if (row<=target+1.3 and Surf.Speed>=need) or bot.waterTimer>(profit and .9 or 1.15) or urgent then
+                bot.waterMode='CLIMB_LIP';bot.waterTimer=0
+            end
+            return dir,Ride.Boost>.04,false
+        end
+    end
+    if bot.waterMode=='CLIMB_LIP' then
+        if arch or hasOverhangAt(wave,pos.Z+side*28) then
+            bot.waterMode='CARVE';bot.phase='ARCH ABORT'
+            return waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.2,.9,.028,side,.92),false,false
+        end
+        bot.phase=profit and 'HIGH-POP LAUNCH' or 'MEGA LAUNCH'
+        local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,12.2,.72,.005,side,profit and .38 or .36)
+        local pop=(row>=10.6 and vel.Y>=32) or (row>=11.7 and vel.Y>=18)
+            or (urgent and row>=8.2 and Surf.Speed>65)
+            or (bot.waterTimer>.95 and row>=9.2) or (bot.waterTimer>1.1 and Surf.Speed>78)
+        if pop then
+            local jumped=safeJumpTrigger()
+            bot.waterMode='CARVE';bot.nextLaunchAt=os.clock()+(jumped and (profit and .3 or .5) or .4)
+        elseif bot.waterTimer>1.4 then bot.waterMode='CARVE';bot.nextLaunchAt=os.clock()+.45 end
+        return dir,Ride.Boost>.03,false
+    end
+    bot.waterMode='CARVE'
+    bot.phase=arch and 'FAST TO OPEN' or ((Surf.Flow>.15) and 'STREAM BOOST' or 'PRO CARVE')
+    local laneZ,laneSign,laneAmp,laneEnv=CurrentField.Lane(wave,pos.Z)
+    if laneZ and laneEnv and laneEnv>.25 and math.abs(pos.Z-laneZ)<CurrentField.HalfLength*.92 then
+        local u=(pos.Z-laneZ)*laneSign/CurrentField.HalfLength
+        if math.abs(u)<.95 and CurrentField.Open(wave,laneZ) then
+            local arc,half=CurrentField.Section(u,laneAmp)
+            local myArc=Ocean.Arc(row)
+            if myArc>Wave.LENGTH*.5 then myArc-=Wave.LENGTH end
+            if math.abs(myArc-arc)<half*2.2 then
+                local target=math.clamp(Ocean.RowAt(math.clamp(arc,0,Wave.LENGTH-1)),5,8.3)
+                local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,target,.48,.02,laneSign,.95)
+                return clampArchSafeSteer(dir),Ride.Boost>.35,false
+            end
+        end
+    end
+    if arch then
+        local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.4,.72,.024,side,.99)
+        local boost=Ride.Boost>.18 and row>=7.9 and row<=8.8 and normal.Y>.05
+        return clampArchSafeSteer(dir),boost,false
+    end
+    local t=Ocean.Time
+    local target=7.2+math.sin(t*(profit and 1 or 1.2)+bot.carveSeed)*(profit and 1 or 1.6)
+    local bias=math.clamp(.95-(along-80)*.0018,.65,1)
+    local dir=waveSteerPD(wave,row,pos.Z,outside,normal,vel,target,.5,.02,side,bias)
+    return clampArchSafeSteer(dir),Ride.Boost>.4 and Surf.Speed<maxBoost*.85,false
+end
+local function computeWaterSemiAuto(dt,board,userMove,userBoost,userBrake)
+    local diff=rules();local impact=diff.impact
+    local pos=Surf.Position;local row=Surf.Row;local vel=Surf.Velocity;local normal=Surf.Normal
+    local wave=Surf.Wave;local outside=Surf.Outside
+    local stage,_,kind=Surf.Where();local side=Ocean.Traits(wave).side
+    local steering=userMove.Magnitude>.12
+    local arch=not outside and hasOverhangAt(wave,pos.Z)
+    bot.phase='MANUAL RIDE'
+    local move,boost,brake=nil,nil,nil
+    if cfg.semiSafetyAssist then
+        if cfg.chaseEvade and LP:GetAttribute('SharkTier') then
+            local units=getPredictedPoliceUnits()
+            if units and #units>0 then
+                local dir,wantBoost,wantBrake,wantJump,margin=computePoliceEscapeVector(dt,units,side)
+                if wantJump and (bot.police.anyInside or bot.police.heat>.18 or margin<18) then
+                    safeJumpTrigger();bot.phase='CHASE JUMP SAVE'
+                end
+                if not steering or bot.snapTimer>0 or bot.police.heat>.32 or (bot.police.anyInside and margin<12) then
+                    move=worldWishToStick(dir);boost=wantBoost;brake=wantBrake
+                    bot.phase=('SNAP GUARD H:%d%%'):format(math.round(bot.police.heat*100))
+                end
+            end
+        end
+        if impact and not move then
+            if arch and (row>9.35 or normal.Y<-.1) then
+                move=worldWishToStick(waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.45,.95,.028,side,.82))
+                boost=false;bot.phase='ARCH ROOF GUARD'
+            elseif (Surf.Inside or Surf.Covered) and row<8.15 then
+                move=worldWishToStick(waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.65,.88,.02,side,.82))
+                boost=false;bot.phase='TUBE LIFT >8'
+            elseif outside and row<6 and kind and kind.tube and stage>=Ocean.CURL and stage<1.15 and (Wave.SPEED-vel.X)>impact.headOn*.7 then
+                move=worldWishToStick(Vector3.new(.18,0,side*.98).Unit);bot.phase='LIP GUARD'
+            end
+        end
+        if not move and Surf.Covered and not steering then
+            move=worldWishToStick(waveSteerPD(wave,row,pos.Z,outside,normal,vel,8.55,.68,.025,side,.92))
+            bot.phase='TUBE LOCK'
+        end
+    end
+    if cfg.semiLipAssist and steering and not outside and not Surf.Covered and not Surf.Inside and not arch then
+        if vel.Y>22 and row>=10 and row<=12.8 and Surf.Speed>78 and safeJumpTrigger() then
+            if Ride.Boost>.1 then boost=true end
+            bot.phase='MEGA LIP BOOST'
+        end
+    end
+    if cfg.semiBoostAssist and boost==nil and steering and not userBrake and not Surf.Covered and not Surf.Inside then
+        if Ride.Boost>.75 and Surf.Speed>60 and Surf.Speed<SurfConfig.WATER.BOOST*(Surf.Gear.speed or 1)*.85 then boost=true end
+    end
+    return move,boost,brake
+end
+local function resetOverrides()
+    bot.overrideMove=false;bot.overrideBoost=false;bot.overrideBrake=false;bot.overrideJump=false
+    bot.outMove=Vector2.zero;bot.outBoost=false;bot.outBrake=false;bot.outJump=false
+end
+local function beginAir()
+    bot.inAir=true;bot.surfaceRun=0;bot.snapTimer=0;bot.snapBrakeTimer=0
+    bot.airElapsed=0;bot.predAcc=0;bot.predAir=predictAirTime()
+    bot.jumpFloatHold=0;bot.skiAxisCleared=false;bot.prevVirtualBtn=nil
+    bot.playerTouchedAir=false;bot.airManualGrace=0
+    bot.lastLinePts=Line.Points or 0
+    bot.plan=buildAirPlan(cfg.preset,boardInfo(),math.max(Surf.Left or 1.2,bot.predAir))
+    if cfg.preset~='SEMI_AUTO' or cfg.semiAirTricks then
+        bot.overrideMove=true;bot.overrideBoost=true;bot.overrideBrake=true;bot.overrideJump=true
+        bot.outMove=Vector2.zero;bot.outBoost=false;bot.outBrake=false;bot.outJump=false
+    end
+end
+local function stepBot(dt)
+    if Surf.State=='Ride' then bot.surfaceRun+=dt else bot.surfaceRun=0 end
+    if not cfg.enabled or not gameplayActive() then
+        resetOverrides();bot.phase=not cfg.enabled and 'OFF' or (Surf.State=='Wipe' and 'RECOVERING' or 'PAUSED')
+        bot.inAir=false;bot.plan=nil;state.phase=bot.phase;return
+    end
+    if not LP:GetAttribute('SharkTier') and bot.police.active then
+        bot.police.active=false;bot.police.heat=0;bot.police.unitCount=0;bot.snapTimer=0
+    end
+    local board=boardInfo()
+    local userMove=originalMove()
+    local userBoost=originalHeld('Boost')>0
+    local userBrake=originalHeld('Brake')>0
+    local userJump=originalHeld('Jump')>0
+    if Surf.State=='Air' then
+        if not bot.inAir then beginAir()
+        else
+            bot.airElapsed+=dt;bot.predAcc+=dt
+            if bot.predAcc>=.03 then bot.predAcc=0;bot.predAir=predictAirTime()
+            else bot.predAir=math.max(0,bot.predAir-dt) end
+        end
+        local res=computeAirControls(dt,cfg.preset,board,userMove,userBoost,userBrake,userJump)
+        if res then
+            bot.overrideMove=true;bot.overrideBoost=true;bot.overrideBrake=true;bot.overrideJump=true
+            bot.outMove=res.move;bot.outBoost=res.boost;bot.outBrake=res.brake;bot.outJump=res.jump
+        else resetOverrides();bot.phase='MANUAL AIR' end
+    else
+        if bot.inAir then
+            bot.inAir=false;bot.plan=nil;bot.prevVirtualBtn=nil;bot.jumpFloatHold=0
+            bot.waterMode='CARVE';bot.waterTimer=0
+        end
+        if cfg.preset=='SEMI_AUTO' then
+            local m,b,br=computeWaterSemiAuto(dt,board,userMove,userBoost,userBrake)
+            bot.overrideMove=m~=nil;bot.overrideBoost=b~=nil;bot.overrideBrake=br~=nil;bot.overrideJump=false
+            bot.outMove=m or Vector2.zero;bot.outBoost=b==true;bot.outBrake=br==true;bot.outJump=false
+        else
+            local desired,boost,brake=computeWaterFullAuto(dt,cfg.preset,board)
+            if bot.waterMode=='TUBE' or bot.waterMode=='CHASE_EVADE' or bot.phase=='ARCH ABORT' or bot.phase=='TROUGH SAVE' then
+                bot.smoothWorld=desired
+            elseif cfg.humanize then
+                local noise=math.noise(Ocean.Time*.85,bot.carveSeed)*.05
+                desired=CFrame.Angles(0,noise,0)*desired
+                if bot.smoothWorld.Magnitude<.01 then bot.smoothWorld=desired
+                else
+                    local rate=bot.waterMode=='CLIMB_LIP' and 19 or 10.5
+                    bot.smoothWorld=bot.smoothWorld:Lerp(desired,1-math.exp(-rate*dt))
+                end
+                desired=bot.smoothWorld
+            else bot.smoothWorld=desired end
+            bot.overrideMove=true;bot.overrideBoost=true;bot.overrideBrake=true;bot.overrideJump=true
+            bot.outMove=worldWishToStick(desired);bot.outBoost=boost;bot.outBrake=brake;bot.outJump=false
+        end
+    end
+    state.phase=bot.phase
 end
 if Controls and originalMove and originalHeld then
-    Controls.Move=function(...) if live and cfg.enabled and state.override then return state.move end return originalMove(...) end
+    Controls.Move=function(...)
+        if live and cfg.enabled and bot.overrideMove then return bot.outMove end
+        return originalMove(...)
+    end
     Controls.Held=function(action,...)
-        if live and cfg.enabled and state.override then
-            if action=='Boost' then return state.boost and 1 or 0 end
-            if action=='Brake' then return state.brake and 1 or 0 end
-            if action=='Jump' then return state.jump and 1 or 0 end
+        if live and cfg.enabled then
+            if action=='Boost' and bot.overrideBoost then return bot.outBoost and 1 or 0 end
+            if action=='Brake' and bot.overrideBrake then return bot.outBrake and 1 or 0 end
+            if action=='Jump' and bot.overrideJump then return bot.outJump and 1 or 0 end
         end
         return originalHeld(action,...)
     end
 end
-local stepName='SGW_HUB_V1_STEP'
+local stepName='SGW_HUB_V2_STEP'
 Run:BindToRenderStep(stepName,Enum.RenderPriority.Camera.Value-2,function(dt)
-    local ok,err=pcall(surfStep,math.min(dt,.1))
-    if not ok then state.override=false;state.phase='BOT ERROR';warn('[SGW V1]',err) end
+    if not live then return end
+    local ok,err=pcall(stepBot,dt)
+    if not ok then resetOverrides();state.phase='BOT ERROR';warn('[SGW V2]',err) end
 end)
+if Surf and Surf.Launched then bind(Surf.Launched.Event,function()
+    if not cfg.enabled then return end
+    local ok,err=pcall(beginAir)
+    if not ok then warn('[SGW V2] launch:',err) end
+end) end
+if Ride and Ride.Touchdown then bind(Ride.Touchdown.Event,function()
+    task.defer(function()
+        if not live then return end
+        local delta=(Line.Points or 0)-bot.lastLinePts
+        if delta>100 then state.jumps+=1;bot.jumpPtsSum+=delta end
+    end)
+end) end
 if Line and Line.Banked then bind(Line.Banked.Event,function(points)
-    local pay=BoardConfig and BoardConfig.Pay
-    local cash=safeCall(pay,tonumber(points) or 0)
+    local mult=(DifficultyConfig[Session.Mode] and DifficultyConfig[Session.Mode].score) or 1
+    local cash=safeCall(BoardConfig.Pay,math.round((tonumber(points) or 0)*mult))
     state.banked+=(tonumber(cash) or 0)
 end) end
-if Surf and Surf.Wiped then bind(Surf.Wiped.Event,function() state.wipes+=1 end) end
-if Ride and Ride.Rewarded then bind(Ride.Rewarded.Event,function(r) state.lastRating=tostring(r) end) end
+if Ride and Ride.Rewarded then bind(Ride.Rewarded.Event,function(label)
+    if type(label)=='string' then state.lastRating=label;if label=='MYTHICAL' then bot.mythicalCount+=1 end end
+end) end
+if Surf and Surf.Wiped then bind(Surf.Wiped.Event,function(reason)
+    state.wipes+=1;bot.snapTimer=0;bot.snapBrakeTimer=0
+    bot.lastWipe=tostring(reason or 'wave')
+end) end
+local remotes=RS:FindFirstChild('Remotes')
+local chase=remotes and remotes:FindFirstChild('SharkChase')
+local motion=remotes and remotes:FindFirstChild('SharkMotion')
+if chase then bind(chase.OnClientEvent,function(ev,_,start)
+    local pol=bot.police
+    if ev=='Begin' then
+        pol.active=false;pol.heat=0;pol.anyInside=false;pol.unitCount=0;table.clear(pol.units)
+        bot.snapTimer=0;bot.snapCooldown=0
+        local oceanStart=workspace:GetAttribute('OceanStart') or 0
+        pol.beginAt=typeof(start)=='number' and start-oceanStart or nil
+    elseif ev=='End' then
+        pol.active=false;pol.heat=0;pol.anyInside=false;pol.unitCount=0;table.clear(pol.units)
+        pol.beginAt=nil;bot.snapTimer=0
+    end
+end) end
+if motion then bind(motion.OnClientEvent,function(plr,tier,stamp,p4,p5,p6)
+    if plr~=LP then return end
+    if typeof(p5)=='buffer' and PoliceConfig then
+        local pol=bot.police
+        if pol.beginAt and stamp<pol.beginAt then return end
+        if pol.active and stamp<=pol.stamp then return end
+        local dtPkt=pol.active and stamp-pol.stamp or 0
+        pol.active=true;pol.tier=tier or 1;pol.stamp=stamp;pol.received=os.clock()
+        pol.origin=typeof(p4)=='Vector3' and p4 or Vector3.zero
+        local count=buffer.len(p5)//PoliceConfig.Stride
+        pol.unitCount=count;local heat=0;local inside=false
+        for i=1,count do
+            local u=pol.units[i] or {i=i};local prevV=u.v;local prevGen=u.gen
+            local offset,v,air,trick,ins,h,y,vy,gen,retiring,safe=PoliceConfig.Read(p5,i)
+            u.offset=offset;u.v=v;u.air=air;u.trick=trick;u.inside=ins;u.heat=h
+            u.y=y;u.vy=vy;u.gen=gen;u.retiring=retiring;u.safe=safe
+            local returned=(prevGen and prevGen~=gen) or (not prevGen and safe)
+            u.accel=returned and Vector3.zero or PoliceConfig.Acceleration(prevV,v,dtPkt)
+            pol.units[i]=u;heat=math.max(heat,h);if ins then inside=true end
+        end
+        pol.heat=heat;pol.anyInside=inside
+    elseif typeof(p4)=='Vector3' and typeof(p5)=='Vector3' then
+        bot.shark.stamp=stamp or Ocean.Time
+        bot.shark.pos=Vector3.new(Ocean.Undrift(p4.X,Surf.Position.X),0,p4.Z)
+        bot.shark.vel=p5;bot.shark.strike=typeof(p6)=='number' and p6 or -100
+    end
+end) end
+
 -- UI: KHASTIFY V238-inspired graphite-to-black, purple accent, text navigation.
 local C={accent=Color3.fromRGB(157,91,255),bg=Color3.fromRGB(35,36,41),card=Color3.fromRGB(35,36,41),hover=Color3.fromRGB(44,45,51),text=Color3.fromRGB(240,239,247),muted=Color3.fromRGB(142,143,161),border=Color3.fromRGB(62,63,69)}
 local parent=(gethui and gethui()) or LP:WaitForChild('PlayerGui')
-local old=parent:FindFirstChild('SurfGiantWaveHubV1');if old then old:Destroy() end
+local old=parent:FindFirstChild('SurfGiantWaveHubV2');if old then old:Destroy() end
 local function make(class,props,parentObj)
     local o=Instance.new(class)
     for k,v in pairs(props or {}) do o[k]=v end
@@ -205,7 +947,7 @@ end
 local function round(o,r) make('UICorner',{CornerRadius=UDim.new(0,r or 8)},o);return o end
 local function border(o,color) make('UIStroke',{Color=color or C.border,Thickness=1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border},o);return o end
 local function anim(o,props,dur) local t=Tween:Create(o,TweenInfo.new(dur or .18,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),props);t:Play();return t end
-local gui=make('ScreenGui',{Name='SurfGiantWaveHubV1',ResetOnSpawn=false,IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},parent)
+local gui=make('ScreenGui',{Name='SurfGiantWaveHubV2',ResetOnSpawn=false,IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},parent)
 local window=round(make('Frame',{Name='Window',Size=UDim2.fromOffset(548,595),Position=UDim2.new(.5,-274,.5,-297),BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=.08,BorderSizePixel=0,ClipsDescendants=true},gui),17)
 border(window,C.accent)
 make('UIGradient',{Rotation=90,Color=ColorSequence.new({ColorSequenceKeypoint.new(0,Color3.fromRGB(72,73,78)),ColorSequenceKeypoint.new(.46,Color3.fromRGB(36,37,41)),ColorSequenceKeypoint.new(1,Color3.fromRGB(0,0,0))})},window)
@@ -216,7 +958,7 @@ local function updateClock() local t=DateTime.now();clock.Text=t:FormatLocalTime
 updateClock()
 local content=make('Frame',{Position=UDim2.fromOffset(124,14),Size=UDim2.fromOffset(410,566),BackgroundTransparency=1},window)
 local heading=make('TextLabel',{Position=UDim2.fromOffset(8,4),Size=UDim2.fromOffset(320,31),BackgroundTransparency=1,Text='MONEY',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamBold,TextSize=19,TextColor3=C.text},content)
-local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V1',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
+local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V2',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
 local pages={};local nav={};local tabs={'Money','Auto Surf','Automation','Statistics','Settings'}
 local function label(p,text,size,color,height)
     return make('TextLabel',{Size=UDim2.new(1,-10,0,height or 22),BackgroundTransparency=1,Text=text,TextColor3=color or C.text,TextSize=size or 12,Font=Enum.Font.Gotham,TextXAlignment=Enum.TextXAlignment.Left,TextWrapped=true},p)
@@ -289,24 +1031,24 @@ local presetButtons={}
 for _,id in ipairs(presets) do
     local name=({MAX_PROFIT='MAX PROFIT · Optimize earnings',EPIC_PRO='EPIC PRO · Jump-focused',SEMI_AUTO='SEMI AUTO · Manual steering'})[id]
     local b=button(auto,name,function()
-        cfg.preset=id;state.waterTime=0
+        cfg.preset=id;bot.waterTimer=0;bot.waterMode='CARVE';bot.plan=nil
         for k,v in pairs(presetButtons) do anim(v,{TextColor3=k==id and C.accent or C.text}) end
     end)
     presetButtons[id]=b
 end
 presetButtons.MAX_PROFIT.TextColor3=C.accent
 local phaseText=label(auto,'Status: OFF',12,C.muted,30)
-label(auto,'The V1 controller provides surfing, wave recovery, basic jump assistance, and safe airborne handling. Advanced trick chaining from Script #2 is not yet ported.',11,C.muted,70)
+label(auto,'Surf Pro Suite engine: native controls, predictive wave steering, trick chains, aerial landing and chase evasion.',11,C.muted,70)
 -- AUTOMATION
 local options=pages.Automation
 label(options,'SURFING OPTIONS',13,C.accent,27)
-for _,pair in ipairs({{'Humanize steering','humanize'},{'Auto bank at x10 (profit)','autoBankX10'},{'Hunt whirlpools','huntWhirlpool'},{'Semi · air tricks','semiAirTricks'},{'Semi · auto land','semiAutoLand'},{'Semi · lip assist','semiLipAssist'},{'Semi · safety guard','semiSafetyAssist'},{'Semi · boost assist','semiBoostAssist'},{'Chase evasion (reserved)','chaseEvade'}}) do toggle(options,pair[1],pair[2]) end
-label(options,'Some advanced Script #2 settings are reserved for later integration and are not active in V1.',11,C.muted,48)
+for _,pair in ipairs({{'Humanize steering','humanize'},{'Auto bank at x10 (profit)','autoBankX10'},{'Hunt whirlpools','huntWhirlpool'},{'Semi · air tricks','semiAirTricks'},{'Semi · auto land','semiAutoLand'},{'Semi · lip assist','semiLipAssist'},{'Semi · safety guard','semiSafetyAssist'},{'Semi · boost assist','semiBoostAssist'},{'Chase evasion','chaseEvade'}}) do toggle(options,pair[1],pair[2]) end
+label(options,'Settings directly control the Surf Pro Suite automation engine.',11,C.muted,48)
 -- STATS
 local stats=pages.Statistics
 label(stats,'LIVE TELEMETRY',13,C.accent,27)
 local statLabels={}
-for _,name in ipairs({'Bot status','Surf state','Speed','Current combo','Estimated banked cash','Jumps','Wipeouts','Last rating','Money requests'}) do
+for _,name in ipairs({'Bot status','Surf state','Speed','Current combo','Estimated banked cash','Cash per minute','Jumps','Wipeouts','Last rating','Money requests'}) do
     local f=card(stats,40)
     local l=make('TextLabel',{Position=UDim2.fromOffset(12,0),Size=UDim2.new(1,-24,1,0),BackgroundTransparency=1,Text=name..': --',TextColor3=C.text,TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamMedium,TextSize=12},f)
     statLabels[name]=l
@@ -319,26 +1061,29 @@ label(settings,'KEYBINDS',13,C.accent,27)
 label(settings,'RightShift — Show / hide UI\nF1 — Enable / disable surf bot\nF2 — Cycle surf preset',12,C.text,75)
 local unload
 button(settings,'UNLOAD SURF GIANT WAVE HUB',function() if unload then unload() end end)
-label(settings,'V1 is independent of KHASTIFY HUB. Reloading V1 cleans up the previous instance.',11,C.muted,55)
+label(settings,'V2 is independent of KHASTIFY HUB. Reloading V2 cleans up the previous instance.',11,C.muted,55)
 local close=round(make('TextButton',{Position=UDim2.new(1,-35,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=Color3.fromRGB(48,26,34),Text='×',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
+close.ZIndex=5
 local min=round(make('TextButton',{Position=UDim2.new(1,-65,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=C.card,Text='–',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
+min.ZIndex=5
 local minimized=false
 bind(min.MouseButton1Click,function() minimized=not minimized;min.Text=minimized and '+' or '–';anim(window,{Size=minimized and UDim2.fromOffset(548,48) or UDim2.fromOffset(548,595)}) end)
-local dragging=false;local dragAt;local dragPos
-bind(window.InputBegan,function(input)
+local dragHandle=make('TextButton',{Name='DragHandle',Position=UDim2.fromOffset(0,0),Size=UDim2.fromOffset(476,48),BackgroundTransparency=1,Text='',AutoButtonColor=false,ZIndex=3},window)
+local dragging=false;local dragAt;local dragPos;local dragInput
+bind(dragHandle.InputBegan,function(input)
     if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
-        local relative=input.Position-window.AbsolutePosition
-        if relative.Y<48 then dragging=true;dragAt=input.Position;dragPos=window.Position end
+        local relative=Vector2.new(input.Position.X,input.Position.Y)-window.AbsolutePosition
+        if relative.Y<48 then dragging=true;dragAt=input.Position;dragPos=window.Position;dragInput=input end
     end
 end)
 bind(UIS.InputChanged,function(input)
-    if dragging and (input.UserInputType==Enum.UserInputType.MouseMovement or input.UserInputType==Enum.UserInputType.Touch) then
+    if dragging and (input.UserInputType==Enum.UserInputType.MouseMovement or (input.UserInputType==Enum.UserInputType.Touch and input==dragInput)) then
         local d=input.Position-dragAt
         window.Position=UDim2.new(dragPos.X.Scale,dragPos.X.Offset+d.X,dragPos.Y.Scale,dragPos.Y.Offset+d.Y)
     end
 end)
 bind(UIS.InputEnded,function(input)
-    if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then dragging=false end
+    if input.UserInputType==Enum.UserInputType.MouseButton1 or (input.UserInputType==Enum.UserInputType.Touch and input==dragInput) then dragging=false;dragInput=nil end
 end)
 bind(UIS.InputBegan,function(input,consumed)
     if consumed or UIS:GetFocusedTextBox() then return end
@@ -346,7 +1091,7 @@ bind(UIS.InputBegan,function(input,consumed)
     elseif input.KeyCode==Enum.KeyCode.F1 then cfg.enabled=not cfg.enabled;masterSync()
     elseif input.KeyCode==Enum.KeyCode.F2 then
         local idx=table.find(presets,cfg.preset) or 1
-        cfg.preset=presets[idx%#presets+1]
+        cfg.preset=presets[idx%#presets+1];bot.plan=nil;bot.waterMode='CARVE'
         for k,v in pairs(presetButtons) do v.TextColor3=k==cfg.preset and C.accent or C.text end
     end
 end)
@@ -366,6 +1111,7 @@ bind(Run.Heartbeat,function(dt)
         statLabels['Speed'].Text='Speed: '..tostring(math.floor((Surf and Surf.Speed or 0)*((SurfConfig and SurfConfig.STUDS_TO_KMH) or 1)))..' km/h'
         statLabels['Current combo'].Text='Combo: '..tostring(math.floor(Line and Line.Points or 0))..' pts · x'..tostring(math.floor(Line and Line.Moves or 0))
         statLabels['Estimated banked cash'].Text='Estimated banked cash: $'..tostring(math.floor(state.banked))
+        statLabels['Cash per minute'].Text='Cash per minute: $'..tostring(math.floor(state.banked/math.max(1/60,(os.clock()-bot.sessionStart)/60)))
         statLabels['Jumps'].Text='Jumps: '..tostring(state.jumps)
         statLabels['Wipeouts'].Text='Wipeouts: '..tostring(state.wipes)
         statLabels['Last rating'].Text='Last rating: '..state.lastRating
@@ -374,7 +1120,7 @@ bind(Run.Heartbeat,function(dt)
 end)
 unload=function()
     if not live then return end
-    live=false;cfg.enabled=false;cfg.autoMoney=false;state.override=false
+    live=false;cfg.enabled=false;cfg.autoMoney=false;resetOverrides()
     pcall(function() Run:UnbindFromRenderStep(stepName) end)
     if Controls then
         if originalMove then Controls.Move=originalMove end
@@ -383,9 +1129,9 @@ unload=function()
     for _,c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     table.clear(connections)
     if gui then gui:Destroy() end
-    if ENV.SGW_HUB_V1 then ENV.SGW_HUB_V1=nil end
+    if ENV.SGW_HUB_V2 then ENV.SGW_HUB_V2=nil end
 end
 bind(close.MouseButton1Click,unload)
-ENV.SGW_HUB_V1={Unload=unload,Config=cfg}
+ENV.SGW_HUB_V2={Unload=unload,Config=cfg}
 show('Money')
-print('[SGW HUB V1] Loaded. RightShift: UI, F1: surf bot, F2: preset.')
+print('[SGW HUB V2] Loaded. RightShift: UI, F1: surf bot, F2: preset.')
