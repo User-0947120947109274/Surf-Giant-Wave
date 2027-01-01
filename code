@@ -1,4 +1,4 @@
--- Surf Giant Wave HUB V4 | Surf Pro Suite engine + KHASTIFY-inspired UI
+-- Surf Giant Wave HUB V6 | Surf Pro Suite engine + KHASTIFY-inspired UI
 -- Client-side integration; game updates/server validation may affect features.
 local Players=game:GetService('Players')
 local RS=game:GetService('ReplicatedStorage')
@@ -8,6 +8,8 @@ local Tween=game:GetService('TweenService')
 local Http=game:GetService('HttpService')
 local LP=Players.LocalPlayer
 local ENV=(getgenv and getgenv()) or _G
+if ENV.SGW_HUB_V6 and ENV.SGW_HUB_V6.Unload then pcall(ENV.SGW_HUB_V6.Unload) end
+if ENV.SGW_HUB_V5 and ENV.SGW_HUB_V5.Unload then pcall(ENV.SGW_HUB_V5.Unload) end
 if ENV.SGW_HUB_V4 and ENV.SGW_HUB_V4.Unload then pcall(ENV.SGW_HUB_V4.Unload) end
 if ENV.SGW_HUB_V3 and ENV.SGW_HUB_V3.Unload then pcall(ENV.SGW_HUB_V3.Unload) end
 if ENV.SGW_HUB_V2 and ENV.SGW_HUB_V2.Unload then pcall(ENV.SGW_HUB_V2.Unload) end
@@ -21,7 +23,7 @@ local function loadModule(folder,name)
     if not m then return nil end
     local ok,v=pcall(require,m)
     if ok then return v end
-    warn('[SGW V4] module unavailable: '..name..' '..tostring(v))
+    warn('[SGW V6] module unavailable: '..name..' '..tostring(v))
 end
 local client=LP:WaitForChild('PlayerScripts'):WaitForChild('Client'):WaitForChild('Modules')
 local shared=RS:WaitForChild('Modules')
@@ -38,7 +40,7 @@ local SurfConfig=loadModule(shared,'SurfConfig')
 local BoardConfig=loadModule(shared,'BoardConfig')
 local Whirlpool=loadModule(shared,'Whirlpool')
 local Earn=RS:WaitForChild('Remotes'):FindFirstChild('Earn')
-local cfg={enabled=false,preset='MAX_PROFIT',amount=5000,autoMoney=false,humanize=true,autoBankX10=true,huntWhirlpool=true,semiAirTricks=true,semiAutoLand=true,semiLipAssist=true,semiSafetyAssist=true,semiBoostAssist=true,chaseEvade=true,airHover=false,extraLandingSafety=true}
+local cfg={enabled=false,preset='MAX_PROFIT',amount=5000,autoMoney=false,humanize=true,autoBankX10=true,huntWhirlpool=true,semiAirTricks=true,semiAutoLand=true,semiLipAssist=true,semiSafetyAssist=true,semiBoostAssist=true,chaseEvade=true,extraLandingSafety=true}
 local presets={'MAX_PROFIT','EPIC_PRO','SEMI_AUTO'}
 local state={phase='OFF',lastMoney=0,banked=0,jumps=0,wipes=0,lastRating='-',uiVisible=true}
 -- Surf Pro Suite integration: native Controls.Move / Controls.Held overrides.
@@ -628,6 +630,130 @@ local function whirlpoolTarget()
     local dist=(Vector3.new(Surf.Position.X,0,Surf.Position.Z)-pos).Magnitude
     if dist<950 then return wp,pos,dist end
 end
+-- Permanent hazard guard: physical rock geometry + surfable wave geometry.
+-- Raycasts are conservative: unknown objects are not assumed to be rocks.
+local hazard={last=0,steer=nil,reason=nil,clear=false}
+local function rockPart(part)
+    if not part or part:IsA('Terrain') then return false end
+    local item=part
+    for _=1,4 do
+        if not item then break end
+        local n=item.Name:lower()
+        if n:find('rock') or n:find('boulder') or n:find('cliff') or n:find('stone') then return true end
+        item=item.Parent
+    end
+    return false
+end
+local function rockDanger(origin,dir,distance,params)
+    if dir.Magnitude<.01 then return false end
+    local direction=dir.Unit
+    for _,height in ipairs({2,7,13}) do
+        local start=origin+Vector3.new(0,height,0)
+        local hit=workspace:Raycast(start,direction*distance,params)
+        if hit and rockPart(hit.Instance) then return true,hit.Distance end
+    end
+    return false
+end
+local function hazardGuard(desired)
+    if not Surf or Surf.State~='Ride' or not Surf.Position then return nil end
+    local now=os.clock()
+    if now-hazard.last<.075 then return hazard.steer,hazard.reason end
+    hazard.last=now;hazard.steer=nil;hazard.reason=nil
+    local pos=Surf.Position
+    local vel=Surf.Velocity or Vector3.zero
+    local heading=Vector3.new(vel.X,0,vel.Z)
+    if heading.Magnitude<5 then heading=Vector3.new(desired.X,0,desired.Z) end
+    if heading.Magnitude<.1 then return nil end
+    heading=heading.Unit
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    local excludes={}
+    if LP.Character then table.insert(excludes,LP.Character) end
+    params.FilterDescendantsInstances=excludes
+    params.IgnoreWater=true
+    local origin=Vector3.new(pos.X,pos.Y,pos.Z)
+    local distance=math.clamp(vel.Magnitude*1.7+75,95,320)
+    local right=Vector3.new(-heading.Z,0,heading.X)
+    local danger=rockDanger(origin,heading,distance,params)
+    if not danger then
+        danger=rockDanger(origin,(heading+right*.38).Unit,distance*.8,params)
+        if not danger then danger=rockDanger(origin,(heading-right*.38).Unit,distance*.8,params) end
+    end
+    local wave=Surf.Wave
+    local side=(wave and Ocean.Traits(wave).side) or 1
+    local tunnel=false
+    if wave and not Surf.Outside then
+        local ok,v=pcall(function()
+            return Surf.Covered or Surf.Inside or hasOverhangAt(wave,pos.Z)
+                or hasOverhangAt(wave,pos.Z+side*65)
+                or hasOverhangAt(wave,pos.Z+side*120)
+        end)
+        tunnel=ok and v or false
+    end
+    if not danger and not tunnel then return nil end
+    local target
+    if tunnel then
+        local ok,v=pcall(function()
+            return waveSteerPD(wave,Surf.Row,pos.Z,Surf.Outside,Surf.Normal,vel,8.35,1.2,.045,side,1)
+        end)
+        if ok and v then target=v end
+        hazard.reason='TUNNEL AVOID'
+    end
+    if danger then
+        local left=(heading-right*.95).Unit
+        local rightDir=(heading+right*.95).Unit
+        local leftBlocked=rockDanger(origin,left,distance*.9,params)
+        local rightBlocked=rockDanger(origin,rightDir,distance*.9,params)
+        if not leftBlocked or not rightBlocked then
+            local preferred=(not leftBlocked and rightBlocked) and left or
+                ((not rightBlocked and leftBlocked) and rightDir or
+                ((desired:Dot(left)>desired:Dot(rightDir)) and left or rightDir))
+            target=(preferred+Vector3.new(0,0,side*.1)).Unit
+        else
+            target=(-heading+Vector3.new(0,0,side*.2)).Unit
+        end
+        hazard.reason='ROCK AVOID'
+    end
+    hazard.steer=target
+    return target,hazard.reason
+end
+
+-- Manual aerial suspension. LinearVelocity holds translation, not rotation.
+-- The game's physics/trick scoring may still reject suspended airtime.
+local hover={active=false,attachment=nil,velocity=nil,root=nil}
+local hoverKey=Enum.KeyCode.H
+local capturingHoverKey=false
+local function stopHover()
+    hover.active=false
+    if hover.velocity then pcall(function() hover.velocity:Destroy() end) end
+    if hover.attachment then pcall(function() hover.attachment:Destroy() end) end
+    hover.velocity=nil;hover.attachment=nil;hover.root=nil
+end
+local function toggleHover()
+    if hover.active then stopHover();return end
+    if not Surf or Surf.State~='Air' then
+        warn('[SGW V6] Infinite Airtime: jump first, then press '..hoverKey.Name..' while airborne.')
+        return
+    end
+    local character=LP.Character
+    local root=character and character:FindFirstChild('HumanoidRootPart')
+    if not root or not root:IsA('BasePart') then
+        warn('[SGW V6] Infinite Airtime: no character root found.')
+        return
+    end
+    local attachment=Instance.new('Attachment')
+    attachment.Name='SGW_V6_HoverAttachment';attachment.Parent=root
+    local velocity=Instance.new('LinearVelocity')
+    velocity.Name='SGW_V6_HoverVelocity'
+    velocity.Attachment0=attachment
+    velocity.RelativeTo=Enum.ActuatorRelativeTo.World
+    velocity.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+    velocity.VectorVelocity=Vector3.zero
+    velocity.MaxForce=1e9
+    velocity.Parent=root
+    hover.attachment=attachment;hover.velocity=velocity;hover.root=root;hover.active=true
+end
+
 local function computeWaterFullAuto(dt,preset,board)
     local diff=rules();local impact=diff.impact
     local pos=Surf.Position;local vel=Surf.Velocity;local normal=Surf.Normal
@@ -865,6 +991,7 @@ local function beginAir()
     end
 end
 local function stepBot(dt)
+    if hover.active and (not hover.root or not hover.root.Parent or Surf.State~='Air') then stopHover() end
     sampleGameScore()
     if Surf.State=='Ride' then bot.surfaceRun+=dt else bot.surfaceRun=0 end
     if not cfg.enabled or not gameplayActive() then
@@ -906,10 +1033,14 @@ local function stepBot(dt)
         end
         if cfg.preset=='SEMI_AUTO' then
             local m,b,br=computeWaterSemiAuto(dt,board,userMove,userBoost,userBrake)
+            local safeDirection,safetyReason=hazardGuard(Vector3.new(0,0,1))
+            if safeDirection then m=worldWishToStick(safeDirection);b=false;br=true;bot.phase=safetyReason end
             bot.overrideMove=m~=nil;bot.overrideBoost=b~=nil;bot.overrideBrake=br~=nil;bot.overrideJump=false
             bot.outMove=m or Vector2.zero;bot.outBoost=b==true;bot.outBrake=br==true;bot.outJump=false
         else
             local desired,boost,brake=computeWaterFullAuto(dt,cfg.preset,board)
+            local safeDirection,safetyReason=hazardGuard(desired)
+            if safeDirection then desired=safeDirection;boost=false;brake=true;bot.phase=safetyReason;bot.waterMode='HAZARD_AVOID';bot.nextLaunchAt=os.clock()+1.25 end
             if bot.waterMode=='TUBE' or bot.waterMode=='CHASE_EVADE' or bot.phase=='ARCH ABORT' or bot.phase=='TROUGH SAVE' then
                 bot.smoothWorld=desired
             elseif cfg.humanize then
@@ -926,7 +1057,7 @@ local function stepBot(dt)
             bot.outMove=worldWishToStick(desired);bot.outBoost=boost;bot.outBrake=brake;bot.outJump=false
         end
     end
-    state.phase=bot.phase
+    state.phase=hover.active and ('AIRTIME HOLD · '..tostring(bot.phase)) or bot.phase
 end
 if Controls and originalMove and originalHeld then
     Controls.Move=function(...)
@@ -942,16 +1073,16 @@ if Controls and originalMove and originalHeld then
         return originalHeld(action,...)
     end
 end
-local stepName='SGW_HUB_V4_STEP'
+local stepName='SGW_HUB_V6_STEP'
 Run:BindToRenderStep(stepName,Enum.RenderPriority.Camera.Value-2,function(dt)
     if not live then return end
     local ok,err=pcall(stepBot,dt)
-    if not ok then resetOverrides();state.phase='BOT ERROR';warn('[SGW V4]',err) end
+    if not ok then resetOverrides();state.phase='BOT ERROR';warn('[SGW V6]',err) end
 end)
 if Surf and Surf.Launched then bind(Surf.Launched.Event,function()
     if not cfg.enabled then return end
     local ok,err=pcall(beginAir)
-    if not ok then warn('[SGW V4] launch:',err) end
+    if not ok then warn('[SGW V6] launch:',err) end
 end) end
 if Ride and Ride.Touchdown then bind(Ride.Touchdown.Event,function()
     task.defer(function()
@@ -1021,7 +1152,7 @@ end) end
 -- UI: KHASTIFY V238-inspired graphite-to-black, purple accent, text navigation.
 local C={accent=Color3.fromRGB(157,91,255),bg=Color3.fromRGB(35,36,41),card=Color3.fromRGB(35,36,41),hover=Color3.fromRGB(44,45,51),text=Color3.fromRGB(240,239,247),muted=Color3.fromRGB(142,143,161),border=Color3.fromRGB(62,63,69)}
 local parent=(gethui and gethui()) or LP:WaitForChild('PlayerGui')
-local old=parent:FindFirstChild('SurfGiantWaveHubV2');if old then old:Destroy() end
+local old=parent:FindFirstChild('SurfGiantWaveHubV6');if old then old:Destroy() end
 local function make(class,props,parentObj)
     local o=Instance.new(class)
     for k,v in pairs(props or {}) do o[k]=v end
@@ -1031,7 +1162,7 @@ end
 local function round(o,r) make('UICorner',{CornerRadius=UDim.new(0,r or 8)},o);return o end
 local function border(o,color) make('UIStroke',{Color=color or C.border,Thickness=1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border},o);return o end
 local function anim(o,props,dur) local t=Tween:Create(o,TweenInfo.new(dur or .18,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),props);t:Play();return t end
-local gui=make('ScreenGui',{Name='SurfGiantWaveHubV2',ResetOnSpawn=false,IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},parent)
+local gui=make('ScreenGui',{Name='SurfGiantWaveHubV6',ResetOnSpawn=false,IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},parent)
 local window=round(make('Frame',{Name='Window',Size=UDim2.fromOffset(548,595),Position=UDim2.new(.5,-274,.5,-297),BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=.08,BorderSizePixel=0,ClipsDescendants=true},gui),17)
 border(window,C.accent)
 make('UIGradient',{Rotation=90,Color=ColorSequence.new({ColorSequenceKeypoint.new(0,Color3.fromRGB(72,73,78)),ColorSequenceKeypoint.new(.46,Color3.fromRGB(36,37,41)),ColorSequenceKeypoint.new(1,Color3.fromRGB(0,0,0))})},window)
@@ -1042,7 +1173,7 @@ local function updateClock() local t=DateTime.now();clock.Text=t:FormatLocalTime
 updateClock()
 local content=make('Frame',{Position=UDim2.fromOffset(124,14),Size=UDim2.fromOffset(410,566),BackgroundTransparency=1},window)
 local heading=make('TextLabel',{Position=UDim2.fromOffset(8,4),Size=UDim2.fromOffset(320,31),BackgroundTransparency=1,Text='MONEY',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamBold,TextSize=19,TextColor3=C.text},content)
-local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V4',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
+local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V6',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
 local pages={};local nav={};local tabs={'Money','Auto Surf','Automation','Statistics','Settings'}
 local function label(p,text,size,color,height)
     return make('TextLabel',{Size=UDim2.new(1,-10,0,height or 22),BackgroundTransparency=1,Text=text,TextColor3=color or C.text,TextSize=size or 12,Font=Enum.Font.Gotham,TextXAlignment=Enum.TextXAlignment.Left,TextWrapped=true},p)
@@ -1127,7 +1258,18 @@ label(auto,'Surf Pro Suite engine: native controls, predictive wave steering, tr
 local options=pages.Automation
 label(options,'SURFING OPTIONS',13,C.accent,27)
 for _,pair in ipairs({{'Humanize steering','humanize'},{'Auto bank at 500K (x10 profit)','autoBankX10'},{'Hunt whirlpools','huntWhirlpool'},{'Semi · air tricks','semiAirTricks'},{'Semi · auto land','semiAutoLand'},{'Semi · lip assist','semiLipAssist'},{'Semi · safety guard','semiSafetyAssist'},{'Semi · boost assist','semiBoostAssist'},{'Chase evasion','chaseEvade'},{'Extra landing safety (Hard)','extraLandingSafety'}}) do toggle(options,pair[1],pair[2]) end
-label(options,'Hover / infinite airtime is not enabled: needs physics and score validation before release.',11,C.muted,48)
+-- Manually triggered hover, with a rebind button beside the feature.
+local hoverRow=round(make('Frame',{Size=UDim2.new(1,-10,0,39),BackgroundColor3=C.card,BackgroundTransparency=.08,BorderSizePixel=0},options),8)
+border(hoverRow)
+local hoverAction=make('TextButton',{Position=UDim2.fromOffset(10,2),Size=UDim2.new(1,-124,1,-4),BackgroundTransparency=1,Text='Infinite Airtime  ·  Toggle',TextColor3=C.text,TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamMedium,TextSize=12},hoverRow)
+local hoverBindButton=round(make('TextButton',{Position=UDim2.new(1,-107,0,5),Size=UDim2.fromOffset(98,29),BackgroundColor3=C.border,BorderSizePixel=0,Text='Key: H',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=11,AutoButtonColor=false},hoverRow),7)
+bind(hoverAction.MouseButton1Click,toggleHover)
+bind(hoverBindButton.MouseButton1Click,function()
+    capturingHoverKey=true
+    hoverBindButton.Text='Press key...'
+    hoverBindButton.TextColor3=C.accent
+end)
+label(options,'Click the key button, then press any keyboard key to rebind. Press Escape to cancel. Hover works only while airborne.',11,C.muted,50)
 -- STATS
 local stats=pages.Statistics
 label(stats,'LIVE TELEMETRY',13,C.accent,27)
@@ -1142,10 +1284,10 @@ local settings=pages.Settings
 label(settings,'INTERFACE',13,C.accent,27)
 label(settings,'Default KHASTIFY graphite/black gradient and purple accent. Sidebar navigation uses text labels.',12,C.text,65)
 label(settings,'KEYBINDS',13,C.accent,27)
-label(settings,'RightShift — Show / hide UI\nF1 — Enable / disable surf bot\nF2 — Cycle surf preset',12,C.text,75)
+label(settings,'RightShift — Show / hide UI\nF1 — Enable / disable surf bot\nF2 — Cycle surf preset\nInfinite Airtime — Customizable on Automation tab',12,C.text,94)
 local unload
 button(settings,'UNLOAD SURF GIANT WAVE HUB',function() if unload then unload() end end)
-label(settings,'V4 is independent of KHASTIFY HUB. Reloading V4 cleans up the previous instance.',11,C.muted,55)
+label(settings,'V6 is independent of KHASTIFY HUB. Reloading V6 cleans up the previous instance.',11,C.muted,55)
 local close=round(make('TextButton',{Position=UDim2.new(1,-35,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=Color3.fromRGB(48,26,34),Text='×',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
 close.ZIndex=5
 local min=round(make('TextButton',{Position=UDim2.new(1,-65,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=C.card,Text='–',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
@@ -1170,8 +1312,19 @@ bind(UIS.InputEnded,function(input)
     if input.UserInputType==Enum.UserInputType.MouseButton1 or (input.UserInputType==Enum.UserInputType.Touch and input==dragInput) then dragging=false;dragInput=nil end
 end)
 bind(UIS.InputBegan,function(input,consumed)
+    if capturingHoverKey then
+        if input.UserInputType~=Enum.UserInputType.Keyboard then return end
+        capturingHoverKey=false
+        if input.KeyCode~=Enum.KeyCode.Escape and input.KeyCode~=Enum.KeyCode.Unknown then
+            hoverKey=input.KeyCode
+        end
+        hoverBindButton.Text='Key: '..hoverKey.Name
+        hoverBindButton.TextColor3=C.text
+        return
+    end
     if consumed or UIS:GetFocusedTextBox() then return end
     if input.KeyCode==Enum.KeyCode.RightShift then gui.Enabled=not gui.Enabled
+    elseif input.KeyCode==hoverKey then toggleHover()
     elseif input.KeyCode==Enum.KeyCode.F1 then cfg.enabled=not cfg.enabled;masterSync()
     elseif input.KeyCode==Enum.KeyCode.F2 then
         local idx=table.find(presets,cfg.preset) or 1
@@ -1204,7 +1357,7 @@ bind(Run.Heartbeat,function(dt)
 end)
 unload=function()
     if not live then return end
-    live=false;cfg.enabled=false;cfg.autoMoney=false;clearBankCycle();resetOverrides()
+    live=false;cfg.enabled=false;cfg.autoMoney=false;stopHover();clearBankCycle();resetOverrides()
     pcall(function() Run:UnbindFromRenderStep(stepName) end)
     if Controls then
         if originalMove then Controls.Move=originalMove end
@@ -1213,9 +1366,9 @@ unload=function()
     for _,c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     table.clear(connections)
     if gui then gui:Destroy() end
-    if ENV.SGW_HUB_V4 then ENV.SGW_HUB_V4=nil end
+    if ENV.SGW_HUB_V6 then ENV.SGW_HUB_V6=nil end
 end
 bind(close.MouseButton1Click,unload)
-ENV.SGW_HUB_V4={Unload=unload,Config=cfg,ScoreProbe=scoreProbe,BankCycle=bankCycle}
+ENV.SGW_HUB_V6={Unload=unload,Config=cfg,ScoreProbe=scoreProbe,BankCycle=bankCycle,Hover=hover,ToggleHover=toggleHover}
 show('Money')
-print('[SGW HUB V4] Loaded. RightShift: UI, F1: surf bot, F2: preset.')
+print('[SGW HUB V6] Loaded. RightShift: UI, F1: surf bot, F2: preset, '..hoverKey.Name..': airtime hover.')
