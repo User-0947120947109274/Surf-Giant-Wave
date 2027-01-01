@@ -1,0 +1,391 @@
+-- Surf Giant Wave HUB V1 | standalone KHASTIFY-inspired interface
+-- Client-side integration; game updates/server validation may affect features.
+local Players=game:GetService('Players')
+local RS=game:GetService('ReplicatedStorage')
+local Run=game:GetService('RunService')
+local UIS=game:GetService('UserInputService')
+local Tween=game:GetService('TweenService')
+local Http=game:GetService('HttpService')
+local LP=Players.LocalPlayer
+local ENV=(getgenv and getgenv()) or _G
+if ENV.SGW_HUB_V1 and ENV.SGW_HUB_V1.Unload then pcall(ENV.SGW_HUB_V1.Unload) end
+local live=true
+local connections={}
+local function bind(sig,fn) local c=sig:Connect(fn);table.insert(connections,c);return c end
+local function loadModule(folder,name)
+    local m=folder and folder:FindFirstChild(name)
+    if not m then return nil end
+    local ok,v=pcall(require,m)
+    if ok then return v end
+    warn('[SGW V1] module unavailable: '..name..' '..tostring(v))
+end
+local client=LP:WaitForChild('PlayerScripts'):WaitForChild('Client'):WaitForChild('Modules')
+local shared=RS:WaitForChild('Modules')
+local Controls=loadModule(client,'Controls')
+local Surf=loadModule(client,'Surf')
+local Ride=loadModule(client,'Ride')
+local Tricks=loadModule(client,'Tricks')
+local Session=loadModule(client,'Session')
+local Line=loadModule(client,'Line')
+local Wallet=loadModule(client,'Wallet')
+local Ocean=loadModule(shared,'OceanField')
+local Wave=loadModule(shared,'WaveConfig')
+local SurfConfig=loadModule(shared,'SurfConfig')
+local BoardConfig=loadModule(shared,'BoardConfig')
+local Whirlpool=loadModule(shared,'Whirlpool')
+local Earn=RS:WaitForChild('Remotes'):FindFirstChild('Earn')
+local cfg={enabled=false,preset='MAX_PROFIT',amount=5000,autoMoney=false,humanize=true,autoBankX10=true,huntWhirlpool=true,semiAirTricks=true,semiAutoLand=true,semiLipAssist=true,semiSafetyAssist=true,semiBoostAssist=true,chaseEvade=true}
+local presets={'MAX_PROFIT','EPIC_PRO','SEMI_AUTO'}
+local state={phase='OFF',move=Vector2.zero,boost=false,brake=false,jump=false,override=false,airTime=0,waterTime=0,nextJump=0,lastMoney=0,banked=0,jumps=0,wipes=0,lastRating='-',lastLine=0,previousAir=false,uiVisible=true}
+local originalMove=Controls and Controls.Move
+local originalHeld=Controls and Controls.Held
+local function safeCall(fn,...) if type(fn)~='function' then return nil end local ok,v=pcall(fn,...);if ok then return v end end
+local function sendMoney()
+    if not Earn or not Earn:IsA('RemoteEvent') then return false end
+    local n=tonumber(cfg.amount)
+    if not n or n<1 or n>1e12 or n~=math.floor(n) then return false end
+    local ok=pcall(function() Earn:FireServer(n) end)
+    if ok then state.lastMoney=os.clock() end
+    return ok
+end
+local function directionStick(world)
+    local cam=workspace.CurrentCamera
+    if not cam then return Vector2.zero end
+    local f=Vector3.new(cam.CFrame.LookVector.X,0,cam.CFrame.LookVector.Z)
+    local r=Vector3.new(cam.CFrame.RightVector.X,0,cam.CFrame.RightVector.Z)
+    if f.Magnitude<.01 or r.Magnitude<.01 then return Vector2.zero end
+    f=f.Unit;r=r.Unit
+    local v=Vector2.new(world:Dot(r),world:Dot(f))
+    return v.Magnitude>1 and v.Unit or v
+end
+local function safeJump()
+    if not Surf or Surf.State~='Ride' or os.clock()<state.nextJump then return end
+    if Surf.Covered or Surf.Inside or Surf.Outside then return end
+    local ok=pcall(function() Surf.Jump() end)
+    if ok then state.nextJump=os.clock()+.6 end
+end
+local function surfStep(dt)
+    if not cfg.enabled or not Controls or not Surf or not Ride or not Ocean then state.override=false;state.phase=cfg.enabled and 'MODULES UNAVAILABLE' or 'OFF';return end
+    if Surf.State=='Wipe' or Surf.State=='Walk' or Ride.Paused or (Session and Session.Choosing) then
+        state.override=false;state.phase='PAUSED / RECOVERING';return
+    end
+    local semi=cfg.preset=='SEMI_AUTO'
+    local air=Surf.State=='Air'
+    local move=Vector2.zero
+    local boost=false
+    local brake=false
+    local jump=false
+    if air then
+        if not state.previousAir then state.airTime=0;state.jumps+=1 end
+        state.airTime+=dt
+        local left=tonumber(Surf.Left) or 0
+        state.phase='AIR · '..string.format('%.1fs',left)
+        if semi and not cfg.semiAirTricks then
+            state.override=false
+            state.previousAir=true
+            return
+        end
+        -- Conservative airborne control. The source script's debug-upvalue
+        -- trick solver is not reproduced here; avoid unfinished rotations.
+        if left>.9 and state.airTime>.12 and state.airTime<.5 then
+            boost=(cfg.preset=='EPIC_PRO' or cfg.preset=='MAX_PROFIT')
+        end
+        if left<.65 and cfg.semiAutoLand then move=Vector2.zero;boost=false end
+    elseif Surf.State=='Ride' then
+        state.waterTime+=dt
+        local pos=Surf.Position
+        local wave=Surf.Wave
+        local side=1
+        local ok,traits=pcall(function() return Ocean.Traits(wave) end)
+        if ok and traits and traits.side then side=traits.side end
+        local row=tonumber(Surf.Row) or 7
+        local speed=tonumber(Surf.Speed) or 0
+        local boostLevel=tonumber(Ride.Boost) or 0
+        local covered=Surf.Covered or Surf.Inside
+        local target=Vector3.new(.10,0,side)
+        if semi then
+            state.override=false
+            state.phase='MANUAL RIDE'
+            if cfg.semiSafetyAssist and covered then
+                state.phase='TUBE SAFETY'
+                local x=(row>9.2 and .55) or (row<8.1 and -.5) or 0
+                state.move=directionStick(Vector3.new(x,0,side).Unit)
+                state.boost=false;state.brake=false;state.jump=false
+                state.override=true
+            elseif cfg.semiLipAssist and row>10.6 and speed>75 then
+                safeJump()
+            end
+            state.previousAir=false
+            return
+        end
+        if covered then
+            state.phase='TUBE EXIT'
+            target=Vector3.new(row>9 and .65 or (row<8.1 and -.45 or .08),0,side).Unit
+            boost=boostLevel>.2 and row>8.1 and row<9.2
+        elseif Surf.Outside then
+            state.phase='RECOVER FACE'
+            target=Vector3.new(.3,0,side).Unit
+            boost=boostLevel>.35
+        else
+            local points=(Line and tonumber(Line.Points)) or 0
+            local moves=(Line and tonumber(Line.Moves)) or 0
+            local limit=(SurfConfig and SurfConfig.LINE and SurfConfig.LINE.most) or 10
+            if cfg.preset=='MAX_PROFIT' and cfg.autoBankX10 and moves>=limit and points>=25000 then
+                state.phase='BANK x'..tostring(moves)
+                target=Vector3.new(.15,0,side).Unit
+                boost=false
+            else
+                local t=os.clock()
+                local targetRow=cfg.preset=='EPIC_PRO' and 5.0 or 6.0
+                if row>targetRow+1.4 and state.waterTime%4<1.7 then
+                    state.phase='JUMP SETUP'
+                    target=Vector3.new(.8,0,side*.55).Unit
+                elseif row<10.5 and state.waterTime%4>=1.7 then
+                    state.phase='LIP CLIMB'
+                    target=Vector3.new(-.85,0,side*.5).Unit
+                else
+                    state.phase='SURF CARVE'
+                    target=Vector3.new(math.sin(t*.7)*.23,0,side).Unit
+                end
+                if row>10.2 and speed>65 and state.waterTime%4>=1.7 then safeJump() end
+                boost=boostLevel>.2 and speed<150
+            end
+        end
+        if cfg.huntWhirlpool and Whirlpool and not covered and not Surf.Outside then
+            local okW,wp=pcall(function() return Whirlpool.At(Ocean) end)
+            if okW and wp and wp.gain and wp.gain>=.68 and wp.drift and wp.z then
+                local wx=safeCall(Ocean.Undrift,wp.drift,pos.X)
+                if wx then
+                    local d=Vector3.new(wx-pos.X,0,wp.z-pos.Z)
+                    if d.Magnitude>5 and d.Magnitude<700 then target=d.Unit;state.phase='WHIRLPOOL HUNT' end
+                end
+            end
+        end
+        if cfg.humanize then target=(target+Vector3.new(math.noise(os.clock()*.6,3)*.025,0,0)).Unit end
+        move=directionStick(target)
+    else
+        state.override=false;state.phase='WAITING';state.previousAir=false;return
+    end
+    state.move=move;state.boost=boost;state.brake=brake;state.jump=jump;state.override=true
+    state.previousAir=air
+end
+if Controls and originalMove and originalHeld then
+    Controls.Move=function(...) if live and cfg.enabled and state.override then return state.move end return originalMove(...) end
+    Controls.Held=function(action,...)
+        if live and cfg.enabled and state.override then
+            if action=='Boost' then return state.boost and 1 or 0 end
+            if action=='Brake' then return state.brake and 1 or 0 end
+            if action=='Jump' then return state.jump and 1 or 0 end
+        end
+        return originalHeld(action,...)
+    end
+end
+local stepName='SGW_HUB_V1_STEP'
+Run:BindToRenderStep(stepName,Enum.RenderPriority.Camera.Value-2,function(dt)
+    local ok,err=pcall(surfStep,math.min(dt,.1))
+    if not ok then state.override=false;state.phase='BOT ERROR';warn('[SGW V1]',err) end
+end)
+if Line and Line.Banked then bind(Line.Banked.Event,function(points)
+    local pay=BoardConfig and BoardConfig.Pay
+    local cash=safeCall(pay,tonumber(points) or 0)
+    state.banked+=(tonumber(cash) or 0)
+end) end
+if Surf and Surf.Wiped then bind(Surf.Wiped.Event,function() state.wipes+=1 end) end
+if Ride and Ride.Rewarded then bind(Ride.Rewarded.Event,function(r) state.lastRating=tostring(r) end) end
+-- UI: KHASTIFY V238-inspired graphite-to-black, purple accent, text navigation.
+local C={accent=Color3.fromRGB(157,91,255),bg=Color3.fromRGB(35,36,41),card=Color3.fromRGB(35,36,41),hover=Color3.fromRGB(44,45,51),text=Color3.fromRGB(240,239,247),muted=Color3.fromRGB(142,143,161),border=Color3.fromRGB(62,63,69)}
+local parent=(gethui and gethui()) or LP:WaitForChild('PlayerGui')
+local old=parent:FindFirstChild('SurfGiantWaveHubV1');if old then old:Destroy() end
+local function make(class,props,parentObj)
+    local o=Instance.new(class)
+    for k,v in pairs(props or {}) do o[k]=v end
+    o.Parent=parentObj
+    return o
+end
+local function round(o,r) make('UICorner',{CornerRadius=UDim.new(0,r or 8)},o);return o end
+local function border(o,color) make('UIStroke',{Color=color or C.border,Thickness=1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border},o);return o end
+local function anim(o,props,dur) local t=Tween:Create(o,TweenInfo.new(dur or .18,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),props);t:Play();return t end
+local gui=make('ScreenGui',{Name='SurfGiantWaveHubV1',ResetOnSpawn=false,IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},parent)
+local window=round(make('Frame',{Name='Window',Size=UDim2.fromOffset(548,595),Position=UDim2.new(.5,-274,.5,-297),BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=.08,BorderSizePixel=0,ClipsDescendants=true},gui),17)
+border(window,C.accent)
+make('UIGradient',{Rotation=90,Color=ColorSequence.new({ColorSequenceKeypoint.new(0,Color3.fromRGB(72,73,78)),ColorSequenceKeypoint.new(.46,Color3.fromRGB(36,37,41)),ColorSequenceKeypoint.new(1,Color3.fromRGB(0,0,0))})},window)
+local sidebar=make('Frame',{Size=UDim2.fromOffset(112,595),BackgroundTransparency=1},window)
+local clock=make('TextLabel',{Position=UDim2.fromOffset(5,18),Size=UDim2.fromOffset(102,27),BackgroundTransparency=1,Text='--:--',Font=Enum.Font.GothamBold,TextSize=17,TextColor3=C.text},sidebar)
+local date=make('TextLabel',{Position=UDim2.fromOffset(5,46),Size=UDim2.fromOffset(102,19),BackgroundTransparency=1,Text='',Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},sidebar)
+local function updateClock() local t=DateTime.now();clock.Text=t:FormatLocalTime('HH:mm','en-us');date.Text=t:FormatLocalTime('MMM d, yyyy','en-us') end
+updateClock()
+local content=make('Frame',{Position=UDim2.fromOffset(124,14),Size=UDim2.fromOffset(410,566),BackgroundTransparency=1},window)
+local heading=make('TextLabel',{Position=UDim2.fromOffset(8,4),Size=UDim2.fromOffset(320,31),BackgroundTransparency=1,Text='MONEY',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamBold,TextSize=19,TextColor3=C.text},content)
+local subtitle=make('TextLabel',{Position=UDim2.fromOffset(8,35),Size=UDim2.fromOffset(380,20),BackgroundTransparency=1,Text='Surf Giant Wave · V1',TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.Gotham,TextSize=11,TextColor3=C.muted},content)
+local pages={};local nav={};local tabs={'Money','Auto Surf','Automation','Statistics','Settings'}
+local function label(p,text,size,color,height)
+    return make('TextLabel',{Size=UDim2.new(1,-10,0,height or 22),BackgroundTransparency=1,Text=text,TextColor3=color or C.text,TextSize=size or 12,Font=Enum.Font.Gotham,TextXAlignment=Enum.TextXAlignment.Left,TextWrapped=true},p)
+end
+local function card(p,h)
+    local f=round(make('Frame',{Size=UDim2.new(1,-10,0,h),BackgroundColor3=C.card,BackgroundTransparency=.08,BorderSizePixel=0},p),9)
+    border(f)
+    return f
+end
+local function button(p,title,callback)
+    local b=round(make('TextButton',{Size=UDim2.new(1,-10,0,35),BackgroundColor3=C.card,BackgroundTransparency=.08,BorderSizePixel=0,Text=title,TextColor3=C.text,Font=Enum.Font.GothamMedium,TextSize=12,AutoButtonColor=false},p),8)
+    border(b)
+    bind(b.MouseEnter,function() anim(b,{BackgroundColor3=C.hover}) end)
+    bind(b.MouseLeave,function() anim(b,{BackgroundColor3=C.card}) end)
+    bind(b.MouseButton1Click,callback)
+    return b
+end
+local function toggle(p,title,key)
+    local row=round(make('TextButton',{Size=UDim2.new(1,-10,0,35),BackgroundColor3=C.card,BackgroundTransparency=.08,BorderSizePixel=0,Text='',AutoButtonColor=false},p),8)
+    border(row)
+    make('TextLabel',{Position=UDim2.fromOffset(12,0),Size=UDim2.new(1,-76,1,0),BackgroundTransparency=1,Text=title,TextColor3=C.text,TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamMedium,TextSize=12},row)
+    local pill=round(make('Frame',{Position=UDim2.new(1,-52,.5,-9),Size=UDim2.fromOffset(37,18),BackgroundColor3=C.border,BorderSizePixel=0},row),9)
+    local dot=round(make('Frame',{Position=UDim2.fromOffset(3,3),Size=UDim2.fromOffset(12,12),BackgroundColor3=C.text,BorderSizePixel=0},pill),6)
+    local function sync()
+        anim(pill,{BackgroundColor3=cfg[key] and C.accent or C.border})
+        anim(dot,{Position=cfg[key] and UDim2.fromOffset(22,3) or UDim2.fromOffset(3,3)})
+    end
+    bind(row.MouseButton1Click,function() cfg[key]=not cfg[key];sync() end)
+    sync()
+    return row,sync
+end
+for i,name in ipairs(tabs) do
+    local y=(name=='Settings') and 529 or (105+(i-1)*64)
+    local b=round(make('TextButton',{Position=UDim2.fromOffset(7,y),Size=UDim2.fromOffset(98,48),BackgroundColor3=C.card,BackgroundTransparency=1,BorderSizePixel=0,Text=name,TextColor3=C.muted,TextSize=11,Font=Enum.Font.GothamBold,AutoButtonColor=false},sidebar),9)
+    nav[name]=b
+    local page=make('ScrollingFrame',{Position=UDim2.fromOffset(8,69),Size=UDim2.fromOffset(398,485),BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,ScrollBarImageColor3=C.accent,CanvasSize=UDim2.fromOffset(0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,Visible=false},content)
+    make('UIListLayout',{Padding=UDim.new(0,9),SortOrder=Enum.SortOrder.LayoutOrder},page)
+    make('UIPadding',{PaddingTop=UDim.new(0,3),PaddingBottom=UDim.new(0,10)},page)
+    pages[name]=page
+end
+local function show(name)
+    for n,p in pairs(pages) do p.Visible=n==name end
+    for n,b in pairs(nav) do
+        anim(b,{BackgroundTransparency=n==name and .08 or 1,BackgroundColor3=n==name and Color3.fromRGB(27,21,42) or C.card,TextColor3=n==name and C.accent or C.muted})
+    end
+    heading.Text=string.upper(name)
+end
+for name,b in pairs(nav) do bind(b.MouseButton1Click,function() show(name) end) end
+-- MONEY
+local money=pages.Money
+label(money,'EARN MONEY',13,C.accent,26)
+local amountCard=card(money,85)
+make('TextLabel',{Position=UDim2.fromOffset(12,8),Size=UDim2.fromOffset(350,22),BackgroundTransparency=1,Text='Money amount',TextXAlignment=Enum.TextXAlignment.Left,TextColor3=C.text,Font=Enum.Font.GothamMedium,TextSize=12},amountCard)
+local amountBox=round(make('TextBox',{Position=UDim2.fromOffset(12,35),Size=UDim2.new(1,-24,0,35),BackgroundColor3=Color3.fromRGB(48,49,56),BackgroundTransparency=.08,BorderSizePixel=0,Text='5000',PlaceholderText='Enter a positive whole number',TextColor3=C.text,PlaceholderColor3=C.muted,ClearTextOnFocus=false,Font=Enum.Font.Gotham,TextSize=13},amountCard),7)
+border(amountBox)
+bind(amountBox.FocusLost,function()
+    local n=tonumber(amountBox.Text)
+    if n and n>=1 and n<=1e12 and n==math.floor(n) then cfg.amount=n else amountBox.Text=tostring(cfg.amount) end
+end)
+local moneyStatus=label(money,'Ready · Server determines whether requests are accepted.',11,C.muted,35)
+button(money,'GET MONEY',function() moneyStatus.Text=sendMoney() and 'Earn request sent.' or 'Earn remote unavailable or amount invalid.' end)
+toggle(money,'Auto Get Money (every 1 second)','autoMoney')
+label(money,'The Earn remote is called with the selected amount. Actual rewards depend on game-side validation.',11,C.muted,48)
+-- AUTO SURF
+local auto=pages['Auto Surf']
+label(auto,'SURF AUTOMATION',13,C.accent,27)
+local master,masterSync=toggle(auto,'Enable Surf Bot','enabled')
+label(auto,'SURF PRESET',13,C.accent,28)
+local presetButtons={}
+for _,id in ipairs(presets) do
+    local name=({MAX_PROFIT='MAX PROFIT · Optimize earnings',EPIC_PRO='EPIC PRO · Jump-focused',SEMI_AUTO='SEMI AUTO · Manual steering'})[id]
+    local b=button(auto,name,function()
+        cfg.preset=id;state.waterTime=0
+        for k,v in pairs(presetButtons) do anim(v,{TextColor3=k==id and C.accent or C.text}) end
+    end)
+    presetButtons[id]=b
+end
+presetButtons.MAX_PROFIT.TextColor3=C.accent
+local phaseText=label(auto,'Status: OFF',12,C.muted,30)
+label(auto,'The V1 controller provides surfing, wave recovery, basic jump assistance, and safe airborne handling. Advanced trick chaining from Script #2 is not yet ported.',11,C.muted,70)
+-- AUTOMATION
+local options=pages.Automation
+label(options,'SURFING OPTIONS',13,C.accent,27)
+for _,pair in ipairs({{'Humanize steering','humanize'},{'Auto bank at x10 (profit)','autoBankX10'},{'Hunt whirlpools','huntWhirlpool'},{'Semi · air tricks','semiAirTricks'},{'Semi · auto land','semiAutoLand'},{'Semi · lip assist','semiLipAssist'},{'Semi · safety guard','semiSafetyAssist'},{'Semi · boost assist','semiBoostAssist'},{'Chase evasion (reserved)','chaseEvade'}}) do toggle(options,pair[1],pair[2]) end
+label(options,'Some advanced Script #2 settings are reserved for later integration and are not active in V1.',11,C.muted,48)
+-- STATS
+local stats=pages.Statistics
+label(stats,'LIVE TELEMETRY',13,C.accent,27)
+local statLabels={}
+for _,name in ipairs({'Bot status','Surf state','Speed','Current combo','Estimated banked cash','Jumps','Wipeouts','Last rating','Money requests'}) do
+    local f=card(stats,40)
+    local l=make('TextLabel',{Position=UDim2.fromOffset(12,0),Size=UDim2.new(1,-24,1,0),BackgroundTransparency=1,Text=name..': --',TextColor3=C.text,TextXAlignment=Enum.TextXAlignment.Left,Font=Enum.Font.GothamMedium,TextSize=12},f)
+    statLabels[name]=l
+end
+-- SETTINGS
+local settings=pages.Settings
+label(settings,'INTERFACE',13,C.accent,27)
+label(settings,'Default KHASTIFY graphite/black gradient and purple accent. Sidebar navigation uses text labels.',12,C.text,65)
+label(settings,'KEYBINDS',13,C.accent,27)
+label(settings,'RightShift — Show / hide UI\nF1 — Enable / disable surf bot\nF2 — Cycle surf preset',12,C.text,75)
+local unload
+button(settings,'UNLOAD SURF GIANT WAVE HUB',function() if unload then unload() end end)
+label(settings,'V1 is independent of KHASTIFY HUB. Reloading V1 cleans up the previous instance.',11,C.muted,55)
+local close=round(make('TextButton',{Position=UDim2.new(1,-35,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=Color3.fromRGB(48,26,34),Text='×',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
+local min=round(make('TextButton',{Position=UDim2.new(1,-65,0,11),Size=UDim2.fromOffset(25,25),BackgroundColor3=C.card,Text='–',TextColor3=C.text,Font=Enum.Font.GothamBold,TextSize=17,BorderSizePixel=0},window),7)
+local minimized=false
+bind(min.MouseButton1Click,function() minimized=not minimized;min.Text=minimized and '+' or '–';anim(window,{Size=minimized and UDim2.fromOffset(548,48) or UDim2.fromOffset(548,595)}) end)
+local dragging=false;local dragAt;local dragPos
+bind(window.InputBegan,function(input)
+    if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
+        local relative=input.Position-window.AbsolutePosition
+        if relative.Y<48 then dragging=true;dragAt=input.Position;dragPos=window.Position end
+    end
+end)
+bind(UIS.InputChanged,function(input)
+    if dragging and (input.UserInputType==Enum.UserInputType.MouseMovement or input.UserInputType==Enum.UserInputType.Touch) then
+        local d=input.Position-dragAt
+        window.Position=UDim2.new(dragPos.X.Scale,dragPos.X.Offset+d.X,dragPos.Y.Scale,dragPos.Y.Offset+d.Y)
+    end
+end)
+bind(UIS.InputEnded,function(input)
+    if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then dragging=false end
+end)
+bind(UIS.InputBegan,function(input,consumed)
+    if consumed or UIS:GetFocusedTextBox() then return end
+    if input.KeyCode==Enum.KeyCode.RightShift then gui.Enabled=not gui.Enabled
+    elseif input.KeyCode==Enum.KeyCode.F1 then cfg.enabled=not cfg.enabled;masterSync()
+    elseif input.KeyCode==Enum.KeyCode.F2 then
+        local idx=table.find(presets,cfg.preset) or 1
+        cfg.preset=presets[idx%#presets+1]
+        for k,v in pairs(presetButtons) do v.TextColor3=k==cfg.preset and C.accent or C.text end
+    end
+end)
+local elapsed=0;local moneyElapsed=0
+bind(Run.Heartbeat,function(dt)
+    if not live then return end
+    moneyElapsed+=dt
+    if cfg.autoMoney and moneyElapsed>=1 then moneyElapsed=moneyElapsed%1;sendMoney() end
+    elapsed+=dt
+    if elapsed<.2 then return end
+    elapsed=0
+    if gui.Enabled then
+        updateClock()
+        phaseText.Text='Status: '..state.phase
+        statLabels['Bot status'].Text='Bot: '..state.phase..' / '..cfg.preset
+        statLabels['Surf state'].Text='Surf state: '..tostring(Surf and Surf.State or 'unknown')
+        statLabels['Speed'].Text='Speed: '..tostring(math.floor((Surf and Surf.Speed or 0)*((SurfConfig and SurfConfig.STUDS_TO_KMH) or 1)))..' km/h'
+        statLabels['Current combo'].Text='Combo: '..tostring(math.floor(Line and Line.Points or 0))..' pts · x'..tostring(math.floor(Line and Line.Moves or 0))
+        statLabels['Estimated banked cash'].Text='Estimated banked cash: $'..tostring(math.floor(state.banked))
+        statLabels['Jumps'].Text='Jumps: '..tostring(state.jumps)
+        statLabels['Wipeouts'].Text='Wipeouts: '..tostring(state.wipes)
+        statLabels['Last rating'].Text='Last rating: '..state.lastRating
+        statLabels['Money requests'].Text='Money requests: '..(cfg.autoMoney and 'AUTO ON' or 'AUTO OFF')
+    end
+end)
+unload=function()
+    if not live then return end
+    live=false;cfg.enabled=false;cfg.autoMoney=false;state.override=false
+    pcall(function() Run:UnbindFromRenderStep(stepName) end)
+    if Controls then
+        if originalMove then Controls.Move=originalMove end
+        if originalHeld then Controls.Held=originalHeld end
+    end
+    for _,c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    table.clear(connections)
+    if gui then gui:Destroy() end
+    if ENV.SGW_HUB_V1 then ENV.SGW_HUB_V1=nil end
+end
+bind(close.MouseButton1Click,unload)
+ENV.SGW_HUB_V1={Unload=unload,Config=cfg}
+show('Money')
+print('[SGW HUB V1] Loaded. RightShift: UI, F1: surf bot, F2: preset.')
